@@ -83,7 +83,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T10 | S8,S4 — api orders endpoints + student_app order/barcode/cancel | writer B2 | fec9891 (done: api 27/27, flutter 59/59, analyze clean, linux+apk builds, curl smoke) |
 | T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
-| T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs pending |
+| T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs a4c63c3 |
 
 ## Log
 
