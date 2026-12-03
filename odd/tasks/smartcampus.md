@@ -88,6 +88,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
 | T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs a4c63c3 |
 | T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | 4631cf9 (done: 18 tests, clippy OK, pnpm build OK, app starts; A 2.5 s, B 36.8 s; UI not clicked) |
+| T15 | S2 — payment_completed stamped after measured server processing (no 0 ms services); DB reset to seed + simulator data | inline | bdd1e78 (RED→GREEN, 19 tests; wallet p50 4 ms) |
 
 ## Log
 
@@ -103,3 +104,4 @@ L8 — T12 verifier: order redeem/cancel/refund/auth PASS; weak cancel-race test
 L9 — User: "perfectoi, igual quiero quitar un paso del flujo al escanear un pago con billetera ..." (S9).
 L10 — User: "Bien, solo una cosa mas que quiero modificar con respecto al flujo de atencion: ..." (S10).
 L11 — User decisions: "Mantener una confirmación solo para efectivo"; "Primer intento de escaneo (Recomendado)".
+L12 — User: "1. si me parece bien, la latencia simulada deberia ser lo que tardaria en procesarse en el servidor 2. si la estuve probando, quiero que resetees la db (osea que queden los datos creados por vos)".
