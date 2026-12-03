@@ -12,7 +12,7 @@ average_duration = SUM(duration_ms de operaciones válidas y completadas)
                    / COUNT(operaciones válidas y completadas)
 ```
 
-**Operación válida y completada:** un `service_id` que tiene un `identification_started` y un `payment_completed` posterior a ese inicio. En el flujo por pedidos, `payment_completed` se genera cuando el operador confirma el pedido en caja (ver evento 4). Las atenciones canceladas o sin pago no entran en el promedio, pero se miden aparte (embudo y errores) para que una mejora del promedio no esconda abandonos.
+**Operación válida y completada:** un `service_id` que tiene un `identification_started` y un `payment_completed` posterior a ese inicio. En el flujo por pedidos, `payment_completed` se genera cuando se canjea el pedido en caja: automáticamente tras un escaneo válido (billetera) o cuando el operador confirma (efectivo) (ver evento 4). Las atenciones canceladas o sin pago no entran en el promedio, pero se miden aparte (embudo y errores) para que una mejora del promedio no esconda abandonos.
 
 **Por qué es leading:** si baja el tiempo de cada atención, debería bajar la espera en la fila durante las horas pico, que es el valor central del producto. Este indicador se mueve antes que los resultados (lagging) como la satisfacción o la cantidad de viandas vendidas por franja.
 
@@ -80,7 +80,11 @@ Propiedades comunes a todos los eventos: `event_id` (UUID v4, garantiza que no s
 Un error de base de datos al buscar el pedido no genera este evento.
 
 ### 4. `payment_completed`
-**Disparador:** el operador presiona **"Confirmar"** en caja y el canje del pedido se registra correctamente en la base de datos. Se genera **exclusivamente** después de que el `UPDATE` que pasa el pedido a `redeemed` se confirma; si falla, no se emite. Confirmar el pedido significa que se cobró y que se entregó la vianda: no hay un paso aparte de "registrar entrega".
+**Disparador:** el canje del pedido se registra correctamente en la base de datos. Quién lo dispara depende del medio de pago:
+- **Billetera:** **automático**, justo después de un escaneo válido (`identification_completed`). El cajero no presiona nada.
+- **Efectivo:** cuando el operador presiona **"Confirmar"** en caja, después de cobrar el importe.
+
+En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa el pedido a `redeemed` se confirma; si falla, no se emite. El canje significa que se cobró y que se entregó la vianda: no hay un paso aparte de "registrar entrega".
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
@@ -90,16 +94,16 @@ Un error de base de datos al buscar el pedido no genera este evento.
 | amount | decimal (ARS) | `4500.00` |
 | currency | text | `ARS` |
 | total_duration_ms | int | `11850` (= confirmación − inicio) → **valor de la métrica** |
-| payment_duration_ms | int | `8730` (= confirmación − identificación) |
+| payment_duration_ms | int | `8730` (= canje − identificación; ejemplo de efectivo. En billetera es el tiempo de ida y vuelta del sistema, del orden de 0,4 s) |
 
 **Qué significa "pago completado" con pedidos:**
 - **Efectivo:** el operador cobra el importe en caja y confirma. Es el pago real, igual que antes.
-- **Billetera:** el dinero ya se descontó cuando el estudiante hizo el pedido en la app (pago anticipado). En caja, "Confirmar" es la confirmación del pedido ya pagado y el momento en que se entrega la vianda.
+- **Billetera:** el dinero ya se descontó cuando el estudiante hizo el pedido en la app (pago anticipado). En caja no hay paso de confirmación: el escaneo válido canjea el pedido y es el momento en que se entrega la vianda. `identification_completed` y `payment_completed` se emiten uno detrás del otro y `payment_duration_ms` es solo el tiempo de ida y vuelta del sistema (~0,4 s en el simulador).
 
-**Por qué la métrica conserva su significado:** la métrica mide cuánto tiempo dura la atención en caja desde que el operador empieza a identificar al estudiante hasta que el pago queda cerrado, es decir, cuando el estudiante ya puede retirarse con su comida. Ese punto final sigue siendo `payment_completed` en los dos medios, y se emite solo si el canje se registró. Lo que cambia es el contenido de ese tramo: con billetera ya no incluye el descuento del saldo, y eso es justamente la mejora de producto que se busca medir. Como los tiempos de efectivo y billetera ahora son distintos por diseño, la métrica se analiza también segmentada por `payment_method` (ver [scenarios.md](scenarios.md)).
+**Por qué la métrica conserva su significado:** la métrica mide cuánto tiempo dura la atención en caja desde que el operador empieza a identificar al estudiante hasta que el pago queda cerrado, es decir, cuando el estudiante ya puede retirarse con su comida. Ese punto final sigue siendo `payment_completed` en los dos medios, y se emite solo si el canje se registró. **La definición de la métrica no cambia** (inicio de la identificación → pago completado). Lo que cambia es el contenido de ese tramo: con billetera ya no incluye el descuento del saldo ni un paso manual de confirmación, y eso es justamente la mejora de producto que se busca medir. Como los tiempos de efectivo y billetera ahora son distintos por diseño, la métrica se analiza también segmentada por `payment_method` (ver [scenarios.md](scenarios.md)).
 
 ### 5. `payment_failed`
-**Disparador:** falla un intento de confirmar el pedido. El pedido no se canjea y la atención sigue abierta.
+**Disparador:** falla un intento de canjear el pedido (el canje automático de billetera o el "Confirmar" de efectivo). El pedido no se canjea y la atención sigue abierta.
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
@@ -130,7 +134,7 @@ Ya no existe el saldo insuficiente en caja: el saldo se valida cuando el estudia
 
 ```
 identification_started ──► identification_failed* ──► identification_completed ──► payment_failed* ──► payment_completed
- (Iniciar atención)         (reintento de escaneo)      (pedido identificado)         (confirmar falla)    (Confirmar = canje)
+ (Iniciar atención)         (reintento de escaneo)      (pedido identificado)         (canje falla)    (canje: automático en billetera, "Confirmar" en efectivo)
           │                                                                                              (métrica)
           └──────────────────────────────── service_cancelled (en cualquier punto) ──────────────────────────
 ```

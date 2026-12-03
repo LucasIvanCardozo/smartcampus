@@ -46,7 +46,11 @@ else identificado
   Core --> UI : alumno, legajo, medio de pago, importe, estado
 end
 
-Operador -> UI : "Confirmar" (pagado o cobrado en efectivo)
+alt pedido de billetera (ya pagado)
+  note over UI, Core : Sin "Confirmar": tras un escaneo válido la UI\nllama sola a confirm_service (canje automático)
+else pedido en efectivo
+  Operador -> UI : cobra el efectivo y presiona "Confirmar"
+end
 UI -> Core : confirm_service(service_id)
 Core -> DB : UPDATE orders SET status = redeemed, service_id\nWHERE status IN (paid, pending_cash) AND valid_until > ahora
 alt 0 filas (otro lo canjeó, cancelado o vencido)

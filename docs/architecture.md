@@ -19,7 +19,7 @@ Para regenerarlos: `java -jar /usr/share/java/plantuml/plantuml.jar -tsvg docs/u
 |---|---|---|
 | `student_app/` | Flutter + Dart | Billetera y pedidos del alumno: login, saldo, carga simulada, **hacer un pedido** (pago anticipado con billetera o efectivo al retirar), **código de barras del pedido**, cancelar pedidos, movimientos, credencial digital y ayuda |
 | `api/` | Rust (axum + sqlx) | API REST mínima, **solo** para la app del alumno. Es necesaria porque una app móvil no puede tener credenciales de la base de datos. Crea y cancela pedidos y descuenta/reembolsa el saldo |
-| `cashier/` | Tauri + React/TS + core Rust | Caja: "Iniciar atención", lectura del código de barras del pedido (lector = teclado, o código tipeado), **canje atómico del pedido** (Confirmar = pagado y entregado), operaciones recientes, métricas. **Emite los eventos del tracking plan** |
+| `cashier/` | Tauri + React/TS + core Rust | Caja: "Iniciar atención", lectura del código de barras del pedido (lector = teclado, o código tipeado), **canje atómico del pedido** (billetera: automático al escanear; efectivo: "Confirmar" tras cobrar; en ambos = pagado y entregado), operaciones recientes, métricas. **Emite los eventos del tracking plan** |
 | `simulate` | Binario Rust del core del cajero | Genera atenciones realistas de los escenarios A y B usando el mismo core |
 | PostgreSQL | Docker (`postgres:17`) | Datos transaccionales y eventos de analítica en la misma instancia |
 
@@ -37,7 +37,7 @@ El dinero se mueve en **un solo lugar por cada paso**:
 1. El alumno hace un pedido en la app (una vianda por pedido). Si elige billetera, se descuenta el saldo en ese momento y el pedido queda `paid`; si elige efectivo queda `pending_cash` y se paga en caja. Si el saldo no alcanza, la API responde 409 `insufficient_balance` y no escribe nada.
 2. La app muestra el pedido en "Mis pedidos" con un **código de barras Code128** que codifica el código del pedido (`SC-7K4P2Q`) y el código escrito debajo.
 3. Un pedido vale hasta las 23:59 (hora de Argentina) del día en que se hizo. El vencimiento no se guarda: un pedido abierto con `valid_until` pasado se informa como `expired`.
-4. En caja el operador presiona "Iniciar atención", el lector escanea el código de barras de la pantalla del celular y el sistema muestra alumno, legajo, medio de pago e importe ("Pagado con billetera" o "Cobrar en efectivo: $ X"). Si el código no se puede leer, el operador tipea el código escrito. "Confirmar" canjea el pedido: se da por cobrado y entregado.
+4. En caja el operador presiona "Iniciar atención", el lector escanea el código de barras de la pantalla del celular y el sistema muestra alumno, legajo, medio de pago e importe ("Pagado con billetera" o "Cobrar en efectivo: $ X"). Si el código no se puede leer, el operador tipea el código escrito. El canje (se da por cobrado y entregado) depende del medio de pago: **billetera** (ya pagado) = escanear → identificar → **canje automático**, sin que el operador presione nada; **efectivo** = escanear → identificar → el operador cobra y presiona **"Confirmar"** → canje. Los dos caminos usan el mismo canje atómico del core (`confirm_service`); solo cambia quién lo dispara: la UI sola (billetera) o el operador (efectivo).
 5. El alumno puede cancelar cualquier pedido no canjeado (también uno vencido). Un pedido de billetera se reembolsa con un movimiento `refund`.
 
 La credencial digital (QR con el DNI) sigue en la app del alumno como consulta de identificación, pero la caja ya no la usa.
@@ -85,6 +85,6 @@ La credencial digital (QR con el DNI) sigue en la app del alumno como consulta d
 
 1. **Débito de billetera** (API, al crear el pedido): `UPDATE wallets SET balance_cents = balance_cents - precio WHERE student_id = … AND balance_cents >= precio RETURNING …`. Si no actualiza ninguna fila, no hay saldo suficiente y no se escribe nada (409 `insufficient_balance`). El débito, el pedido (`paid`) y el movimiento `purchase` se guardan en la misma transacción. Además `CHECK (balance_cents >= 0)`. Dos pedidos simultáneos con saldo para uno solo no pasan los dos.
 2. **Canje en caja:** `UPDATE orders SET status = 'redeemed', redeemed_at = …, service_id = …, operator_id = … WHERE … AND status IN ('paid', 'pending_cash') AND valid_until > ahora RETURNING …`. Si dos atenciones compiten por el mismo pedido, gana una; la otra no actualiza ninguna fila, se relee el pedido para informar el motivo y se emite `payment_failed`.
-3. `orders.service_id UNIQUE`: una atención no puede canjear dos pedidos, y repetir "Confirmar" no genera un segundo canje (termina en `payment_failed(order_already_redeemed)`).
+3. `orders.service_id UNIQUE`: una atención no puede canjear dos pedidos, y repetir el canje (por ejemplo, volver a presionar "Confirmar" en efectivo) no genera un segundo canje (termina en `payment_failed(order_already_redeemed)`).
 4. **Cancelación** (API): también es un `UPDATE` condicional (`status IN ('paid', 'pending_cash')`) en la misma transacción que el reembolso. Un canje en caja y una cancelación simultáneos no pueden ganar los dos.
-5. La UI deshabilita "Confirmar" mientras la operación está en curso.
+5. La UI deshabilita "Confirmar" mientras la operación está en curso. En billetera no hay botón: el canje automático se dispara una sola vez por escaneo válido.

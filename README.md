@@ -3,7 +3,7 @@
 Sistema para agilizar la fila del comedor universitario:
 
 - Una **billetera digital** para el estudiante, que además le permite **hacer su pedido por adelantado** (pagando con la billetera o eligiendo efectivo al retirar). Cada pedido tiene un **código de barras** (Code128, código `SC-XXXXXX`).
-- Una **app de caja** para el cajero: escanea el código de barras del pedido que el estudiante muestra en su celular (o tipea el código si no se lee) y con "Confirmar" canjea el pedido: cobrado y entregado. Un pedido se canjea una sola vez.
+- Una **app de caja** para el cajero: escanea el código de barras del pedido que el estudiante muestra en su celular (o tipea el código si no se lee) y canjea el pedido: cobrado y entregado. Los pedidos de **billetera se canjean solos al escanear** (ya están pagados); los de **efectivo** se canjean cuando el cajero cobra y presiona "Confirmar". Un pedido se canjea una sola vez.
 - La **analítica** de la métrica *Tiempo promedio de identificación y pago por estudiante*.
 
 | Carpeta | Qué es | Stack |
@@ -62,7 +62,7 @@ cd student_app && flutter pub get && flutter run -d linux
 1. En la **app del estudiante** (por ejemplo con Ana) tocá **Hacer pedido** y elegí pagar con billetera (se descuenta el saldo) o en efectivo al retirar. En **Mis pedidos** se ve el pedido con su código de barras y el código escrito (`SC-XXXXXX`). Desde ahí también se puede cancelar un pedido no retirado (la billetera se reembolsa).
 2. En la **app de caja** presioná **Iniciar atención**.
 3. Escaneá el código de barras del pedido con un lector (emula un teclado) o escribí el código y presioná Enter. Para la demo sin lector, usá los botones **Simular escaneo**: listan los pedidos abiertos de hoy.
-4. La caja muestra el alumno, el legajo y el medio de pago: "Pagado con billetera" o "Cobrar en efectivo: $ X". Presioná **Confirmar**: el pedido queda canjeado (cobrado y entregado). Si se intenta canjear de nuevo, la caja lo rechaza.
+4. La caja muestra el alumno, el legajo y el medio de pago: "Pagado con billetera" o "Cobrar en efectivo: $ X". Si es de **billetera**, el pedido se canjea solo apenas se escanea: queda cobrado y entregado, sin presionar nada. Si es de **efectivo**, cobrá el importe y presioná **Confirmar**: recién ahí queda canjeado. Si se intenta canjear de nuevo, la caja lo rechaza.
 5. Los pedidos vencidos (valen hasta las 23:59, hora de Argentina, del día en que se hicieron), cancelados o ya canjeados dan un error de identificación.
 
 ### Datos simulados y métricas
