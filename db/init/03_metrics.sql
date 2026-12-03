@@ -9,7 +9,7 @@ SELECT s.service_id,
        s.occurred_at                              AS identification_started_at,
        p.occurred_at                              AS payment_completed_at,
        (EXTRACT(EPOCH FROM (p.occurred_at - s.occurred_at)) * 1000)::BIGINT AS duration_ms,
-       s.properties ->> 'payment_method'          AS payment_method,
+       p.properties ->> 'payment_method'          AS payment_method,  -- known only once the order is scanned
        s.properties ->> 'operator_id'             AS operator_id
 FROM analytics_events s
 JOIN analytics_events p

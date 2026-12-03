@@ -1,12 +1,12 @@
 @startuml deployment
 title SmartCampus — Diagrama de despliegue
 skinparam shadowing false
-node "Celular del estudiante\n(Android) o PC (Linux)" {
-  artifact "student_app" as A1
+node "Celular del estudiante\n(Android) o PC (Linux)" as Phone {
+  artifact "student_app\n(muestra el código de barras\ndel pedido en pantalla)" as A1
 }
 node "PC de caja del comedor" {
   artifact "cashier (Tauri)" as A2
-  node "Lector infrarrojo DNI\n(PDF417, emula teclado)" as Scan
+  node "Lector de código de barras\n(Code128, emula teclado)" as Scan
 }
 node "Servidor del campus" {
   artifact "api (binario Rust :8080)" as A3
@@ -18,4 +18,5 @@ A1 --> A3 : HTTP/JSON (REST)
 A3 --> PG : TCP (sqlx)
 A2 --> PG : TCP (sqlx) — LAN del campus
 Scan --> A2 : USB HID
+Scan ..> Phone : lee el código\nde la pantalla (óptico)
 @enduml

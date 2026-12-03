@@ -2,15 +2,15 @@
 
 Sistema para agilizar la fila del comedor universitario:
 
-- Una **billetera digital** para el estudiante.
-- Una **app de caja** para el cajero, que identifica al estudiante escaneando el DNI y cobra en efectivo o con la billetera.
+- Una **billetera digital** para el estudiante, que además le permite **hacer su pedido por adelantado** (pagando con la billetera o eligiendo efectivo al retirar). Cada pedido tiene un **código de barras** (Code128, código `SC-XXXXXX`).
+- Una **app de caja** para el cajero: escanea el código de barras del pedido que el estudiante muestra en su celular (o tipea el código si no se lee) y con "Confirmar" canjea el pedido: cobrado y entregado. Un pedido se canjea una sola vez.
 - La **analítica** de la métrica *Tiempo promedio de identificación y pago por estudiante*.
 
 | Carpeta | Qué es | Stack |
 |---|---|---|
 | `student_app/` | App del estudiante (Android + Linux) | Flutter / Dart |
-| `api/` | API REST mínima que usa solo la app del estudiante | Rust (axum + sqlx) |
-| `cashier/` | App de caja + core de cobro + emisor de eventos + simulador | Tauri + React/TS + Rust |
+| `api/` | API REST mínima que usa solo la app del estudiante (pedidos, billetera) | Rust (axum + sqlx) |
+| `cashier/` | App de caja + core de canje de pedidos + emisor de eventos + simulador | Tauri + React/TS + Rust |
 | `db/init/` | Schema, datos de prueba y vistas de la métrica | PostgreSQL 17 (Docker) |
 | `docs/` | Entregables del TP | Markdown + PlantUML |
 
@@ -49,25 +49,34 @@ cd student_app && flutter pub get && flutter run -d linux
 
 ### Usuarios de prueba (contraseña `campus123`)
 
-| Email | DNI | Caso |
-|---|---|---|
-| ana@campus.edu | 40111222 | Saldo suficiente |
-| bruno@campus.edu | 41222333 | Saldo suficiente |
-| carla@campus.edu | 42333444 | Saldo suficiente |
-| diego@campus.edu | 43444555 | **Saldo insuficiente** ($1.000) |
-| elena@campus.edu | 44555666 | **Cuenta inactiva** (error de identificación) |
+| Email | Caso |
+|---|---|
+| ana@campus.edu | Saldo suficiente |
+| bruno@campus.edu | Saldo suficiente |
+| carla@campus.edu | Saldo suficiente |
+| diego@campus.edu | **Saldo insuficiente** ($1.000): no puede pagar un pedido con la billetera (error 409), solo puede pedir en efectivo |
+| elena@campus.edu | **Cuenta inactiva**: no puede iniciar sesión |
 
-En la caja se puede tipear el DNI, usar los botones "Simular escaneo" o conectar un lector real de DNI. El lector emula un teclado y lee el código PDF417.
+### Demo paso a paso
+
+1. En la **app del estudiante** (por ejemplo con Ana) tocá **Hacer pedido** y elegí pagar con billetera (se descuenta el saldo) o en efectivo al retirar. En **Mis pedidos** se ve el pedido con su código de barras y el código escrito (`SC-XXXXXX`). Desde ahí también se puede cancelar un pedido no retirado (la billetera se reembolsa).
+2. En la **app de caja** presioná **Iniciar atención**.
+3. Escaneá el código de barras del pedido con un lector (emula un teclado) o escribí el código y presioná Enter. Para la demo sin lector, usá los botones **Simular escaneo**: listan los pedidos abiertos de hoy.
+4. La caja muestra el alumno, el legajo y el medio de pago: "Pagado con billetera" o "Cobrar en efectivo: $ X". Presioná **Confirmar**: el pedido queda canjeado (cobrado y entregado). Si se intenta canjear de nuevo, la caja lo rechaza.
+5. Los pedidos vencidos (valen hasta las 23:59, hora de Argentina, del día en que se hicieron), cancelados o ya canjeados dan un error de identificación.
 
 ### Datos simulados y métricas
 
 ```bash
 cd cashier/src-tauri
 cargo run --bin simulate -- --reset           # borra solo los datos simulados
-cargo run --bin simulate -- --scenario a      # escenario A: los valores van bien
-cargo run --bin simulate -- --scenario b      # escenario B: los valores van mal
+cargo run --bin simulate -- --scenario a      # escenario A: 5 días hábiles desde 2026-11-16, 120 atenciones por día
+cargo run --bin simulate -- --scenario b      # escenario B: 5 días hábiles desde 2026-11-23
+# opciones: --days N, --per-day N, --start AAAA-MM-DD, --seed N
 docker exec -it smartcampus-db psql -U smartcampus -c "SELECT * FROM v_metric_daily ORDER BY day"
 ```
+
+El simulador crea pedidos como lo haría la app del estudiante y luego los atiende con el mismo core de la caja.
 
 Las métricas también se ven en la pestaña **Métricas** de la app de caja, con un filtro para separar uso real (`cashier_app`) de datos simulados (`simulator`).
 
@@ -86,3 +95,5 @@ cd api && cargo test                       # necesita la base levantada
 cd cashier/src-tauri && cargo test         # necesita la base levantada
 cd student_app && flutter analyze && flutter test
 ```
+
+Los tests de `api` cubren, entre otros, el pedido con billetera (débito atómico, saldo insuficiente, pedidos concurrentes), la cancelación con reembolso y la carrera entre cancelar y canjear. Los de `cashier` cubren la identificación por código, los motivos de error, que un pedido se canjee una sola vez (también en paralelo) y los eventos emitidos. Los de `student_app` cubren los flujos de pedido, código de barras y cancelación.

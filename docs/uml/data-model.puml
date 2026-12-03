@@ -20,23 +20,27 @@ class sessions {
   student_id : uuid <<FK>>
   expires_at : timestamptz
 }
-class operations {
+class orders {
   id : uuid <<PK>> = transaction_id
-  service_id : uuid <<unique>>
+  code : text <<unique>> (SC-XXXXXX, Code128)
   student_id : uuid <<FK>>
-  operator_id : text
   payment_method : cash|wallet
   amount_cents : bigint
-  status : text
-  data_source : text
-  meal_delivered_at : timestamptz
+  status : paid|pending_cash|redeemed|cancelled
+  data_source : student_app|simulator
+  created_at : timestamptz
+  valid_until : timestamptz
+  cancelled_at : timestamptz
+  redeemed_at : timestamptz
+  service_id : uuid <<unique>>
+  operator_id : text
 }
 class wallet_movements {
   id : uuid <<PK>>
-  kind : topup_simulated|purchase
+  kind : topup_simulated|purchase|refund
   amount_cents : bigint
   balance_after_cents : bigint
-  operation_id : uuid <<FK>>
+  order_id : uuid <<FK>>
 }
 class analytics_events {
   event_id : uuid <<PK>>
@@ -52,8 +56,8 @@ class settings {
 }
 students "1" -- "1" wallets
 students "1" -- "*" sessions
-students "1" -- "*" operations
+students "1" -- "*" orders
 students "1" -- "*" wallet_movements
-operations "1" -- "0..1" wallet_movements
-operations "1" .. "*" analytics_events : service_id
+orders "1" -- "0..2" wallet_movements : purchase, refund
+orders "1" .. "*" analytics_events : service_id
 @enduml

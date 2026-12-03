@@ -15,7 +15,9 @@ package "student_app (Flutter / Dart)" {
 package "api (Rust · axum + sqlx)" {
   [Rutas REST] as Routes
   [Auth (sesiones Bearer)] as Auth
+  [Pedidos: crear / cancelar\n(débito y reembolso)] as Ord
   Routes --> Auth
+  Routes --> Ord
 }
 
 package "cashier (Tauri)" {
@@ -23,11 +25,11 @@ package "cashier (Tauri)" {
   package "Core Rust" {
     [Comandos Tauri (IPC)] as Cmd
     [Servicio de atención] as Svc
-    [Parser DNI (PDF417)] as Dni
-    [Cobro / antidoble cobro] as Pay
+    [Código de pedido\n(normaliza y valida)] as Code
+    [Canje atómico del pedido] as Pay
     [Analytics Emitter\n(cola mpsc + tarea background)] as Emitter
     Cmd --> Svc
-    Svc --> Dni
+    Svc --> Code
     Svc --> Pay
     Svc ..> Emitter : emit(evento)\n<<async, no bloquea>>
   }
@@ -40,7 +42,7 @@ package "simulador (bin Rust)" {
 
 database "PostgreSQL" {
   [students / wallets / sessions] as TStud
-  [operations / wallet_movements] as TOps
+  [orders / wallet_movements] as TOps
   [analytics_events] as TEv
   [vistas de métricas\nv_metric_daily, v_service_outcomes,\nv_error_reasons] as Views
   Views ..> TEv
@@ -51,9 +53,9 @@ Operador --> CUI
 SRepo --> Routes : HTTP/JSON REST\n(sincrónico)
 Auth --> TStud
 Routes --> TStud
-Routes --> TOps
-Pay --> TOps : transacción\n(SELECT … FOR UPDATE)
-Pay --> TStud
+Ord --> TOps : transacción\n(UPDATE condicional del saldo)
+Ord --> TStud
+Pay --> TOps : UPDATE condicional\n(canje, una sola vez)
 Emitter --> TEv : INSERT\n(asincrónico)
 Sim --> Svc : mismo core,\nreloj simulado
 CUI ..> Views : pestaña Métricas

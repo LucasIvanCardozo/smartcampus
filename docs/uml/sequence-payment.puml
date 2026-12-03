@@ -1,43 +1,60 @@
 @startuml sequence-payment
-title Atención con billetera — eventos del tracking plan
+title Pedido del alumno y atención en caja — eventos del tracking plan
 skinparam shadowing false
+actor Estudiante
+participant "App del alumno" as App
+participant "API (Rust)" as Api
 actor Operador
 participant "UI React" as UI
 participant "Core Rust\n(Servicio de atención)" as Core
 participant "Analytics Emitter\n(tarea background)" as Em
 database PostgreSQL as DB
 
-Operador -> UI : "Iniciar atención" (Billetera)
-UI -> Core : start_service(operator_id, wallet)
-Core ->> Em : identification_started
+== Antes de ir a caja: el alumno hace el pedido ==
+Estudiante -> App : "Hacer pedido" (billetera o efectivo)
+App -> Api : POST /orders {payment_method}
+alt billetera
+  Api -> DB : BEGIN; UPDATE wallets SET balance = balance - precio\nWHERE balance >= precio
+  alt saldo insuficiente (0 filas)
+    Api --> App : 409 insufficient_balance
+  else OK
+    Api -> DB : INSERT order (paid) + movimiento purchase; COMMIT
+    Api --> App : 201 pedido con código SC-XXXXXX
+  end
+else efectivo
+  Api -> DB : INSERT order (pending_cash)
+  Api --> App : 201 pedido con código SC-XXXXXX
+end
+App --> Estudiante : código de barras Code128 del pedido
+
+== En caja ==
+Operador -> UI : "Iniciar atención"
+UI -> Core : start_service(operator_id)
+Core ->> Em : identification_started (payment_method = pending)
 Core --> UI : service_id
 Em ->> DB : INSERT analytics_events
 
-Operador -> UI : escanea DNI (lector = teclado)
-UI -> Core : identify_student(service_id, raw, scan)
-Core -> DB : SELECT student, wallet, price
-alt DNI inválido / inexistente / inactivo
+Estudiante -> Operador : muestra el código de barras en el celular
+Operador -> UI : escanea el código (lector = teclado)\no lo tipea si no se lee
+UI -> Core : identify_order(service_id, código, scan | manual)
+Core -> DB : SELECT order + alumno
+alt código inválido / inexistente / ya canjeado / cancelado / vencido
   Core ->> Em : identification_failed(error_reason)
   Core --> UI : error (reintentar)
 else identificado
-  Core ->> Em : identification_completed(identification_duration_ms)
-  Core --> UI : estudiante, saldo, importe, saldo suficiente
+  Core ->> Em : identification_completed(identification_duration_ms,\norder_id, payment_method)
+  Core --> UI : alumno, legajo, medio de pago, importe, estado
 end
 
-Operador -> UI : "Confirmar cobro"
-UI -> Core : confirm_payment(service_id)
-Core -> DB : BEGIN; SELECT wallet FOR UPDATE
-alt saldo insuficiente / cobro duplicado
-  Core -> DB : ROLLBACK
+Operador -> UI : "Confirmar" (pagado o cobrado en efectivo)
+UI -> Core : confirm_service(service_id)
+Core -> DB : UPDATE orders SET status = redeemed, service_id\nWHERE status IN (paid, pending_cash) AND valid_until > ahora
+alt 0 filas (otro lo canjeó, cancelado o vencido)
   Core ->> Em : payment_failed(error_reason)
   Core --> UI : error
-else OK
-  Core -> DB : UPDATE wallet; INSERT operation (service_id UNIQUE);\nINSERT movement; COMMIT
+else canjeado (vianda entregada)
   Core ->> Em : payment_completed(total_duration_ms, payment_duration_ms)
-  Core --> UI : confirmación + transaction_id
+  Core --> UI : confirmación + transaction_id (id del pedido)
 end
-Em ->> DB : INSERT analytics_events (en lote, fuera del flujo de cobro)
-Operador -> UI : "Registrar entrega"
-UI -> Core : register_delivery(operation_id)
-Core -> DB : UPDATE operations SET meal_delivered_at
+Em ->> DB : INSERT analytics_events (en lote, fuera del flujo de atención)
 @enduml
