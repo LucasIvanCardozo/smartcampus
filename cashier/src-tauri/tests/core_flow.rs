@@ -130,13 +130,13 @@ async fn failed_attempt_then_valid_wallet_scan_is_one_service_measured_from_the_
     assert_eq!(identified.props["order_id"], order_id.to_string());
     assert_eq!(identified.props["payment_method"], "wallet");
     let paid = &evs[3];
-    assert_eq!(paid.occurred_at, t0() + secs(7));
+    assert!(paid.occurred_at > t0() + secs(7));
     assert_eq!(paid.props["transaction_id"], order_id.to_string());
     assert_eq!(paid.props["payment_method"], "wallet");
     assert_eq!(paid.props["amount"].as_f64().unwrap(), price as f64 / 100.0);
     assert_eq!(paid.props["currency"], "ARS");
-    assert_eq!(paid.props["total_duration_ms"], 7000);
-    assert_eq!(paid.props["payment_duration_ms"], 0);
+    assert_processing(&paid.props["total_duration_ms"], 7000);
+    assert_processing(&paid.props["payment_duration_ms"], 0);
 
     cleanup(&core, test_id, &[&s]).await;
 }
@@ -180,14 +180,14 @@ async fn cash_scan_awaits_and_redeems_only_when_confirmed() {
     assert_eq!(identified[0].props["identification_duration_ms"], 2000);
     let paid = of(&evs, "payment_completed");
     assert_eq!(paid.len(), 1);
-    assert_eq!(paid[0].occurred_at, t0() + secs(20));
+    assert!(paid[0].occurred_at > t0() + secs(20));
     assert_eq!(paid[0].props["payment_method"], "cash");
     assert_eq!(
         paid[0].props["amount"].as_f64().unwrap(),
         price as f64 / 100.0
     );
-    assert_eq!(paid[0].props["total_duration_ms"], 20000);
-    assert_eq!(paid[0].props["payment_duration_ms"], 18000);
+    assert_processing(&paid[0].props["total_duration_ms"], 20000);
+    assert_processing(&paid[0].props["payment_duration_ms"], 18000);
 
     cleanup(&core, test_id, &[&s]).await;
 }
@@ -310,7 +310,7 @@ async fn a_scan_after_sixty_seconds_closes_the_stale_service_and_starts_a_new_on
     );
     let paid = of(&evs, "payment_completed");
     assert_eq!(paid.len(), 1);
-    assert_eq!(paid[0].props["total_duration_ms"], 0);
+    assert_processing(&paid[0].props["total_duration_ms"], 0);
 
     cleanup(&core, test_id, &[&s]).await;
 }
@@ -659,4 +659,36 @@ async fn price_and_metrics_still_work() {
     assert_eq!(m.today, t0().date_naive());
     assert!(m.daily.iter().all(|d| d.data_source == "simulator"));
     cleanup(&core, test_id, &[]).await;
+}
+
+/// Asserts a measured duration: the expected operator/student time plus the real server
+/// processing time, which is positive and small.
+fn assert_processing(value: &serde_json::Value, expected_ms: i64) {
+    let ms = value.as_i64().unwrap();
+    assert!(
+        ms > expected_ms && ms < expected_ms + 5_000,
+        "expected {expected_ms} ms + processing time, got {ms} ms"
+    );
+}
+
+#[tokio::test]
+async fn payment_completed_is_stamped_after_the_server_processed_the_scan() {
+    let test_id = Uuid::new_v4();
+    let core = test_core(test_id).await;
+    let s = create_student(&core, 0).await;
+    let (_, code) = create_order(&core, &s, "wallet", "paid", None).await;
+
+    core.scan(OP, &code, "scan", t0()).await.unwrap();
+
+    let evs = events(&core, test_id).await;
+    let paid = of(&evs, "payment_completed");
+    assert_eq!(paid.len(), 1);
+    // A clean wallet scan is not 0 ms: it lasts what the server takes to identify and redeem.
+    assert!(paid[0].occurred_at > t0());
+    let elapsed = (paid[0].occurred_at - t0()).num_milliseconds();
+    assert_eq!(paid[0].props["total_duration_ms"], elapsed);
+    assert_processing(&paid[0].props["total_duration_ms"], 0);
+    assert_processing(&paid[0].props["payment_duration_ms"], 0);
+
+    cleanup(&core, test_id, &[&s]).await;
 }

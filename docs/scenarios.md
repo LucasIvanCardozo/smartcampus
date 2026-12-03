@@ -51,27 +51,27 @@ Detalle diario (`SELECT * FROM v_metric_daily WHERE data_source = 'simulator'`):
 
 | Día | Escenario | Completadas | Promedio | p50 | p90 |
 |---|---|---|---|---|---|
-| 2026-11-16 | A | 120 | 1,9 s | 0,0 s | 12,3 s |
-| 2026-11-17 | A | 120 | 2,5 s | 0,0 s | 13,0 s |
-| 2026-11-18 | A | 119 | 2,7 s | 0,0 s | 14,0 s |
-| 2026-11-19 | A | 120 | 3,5 s | 0,0 s | 16,4 s |
-| 2026-11-20 | A | 120 | 2,1 s | 0,0 s | 12,4 s |
+| 2026-11-16 | A | 120 | 1,9 s | 4 ms | 12,3 s |
+| 2026-11-17 | A | 120 | 2,5 s | 4 ms | 13,0 s |
+| 2026-11-18 | A | 119 | 2,7 s | 41 ms | 14,0 s |
+| 2026-11-19 | A | 120 | 3,5 s | 38 ms | 16,4 s |
+| 2026-11-20 | A | 120 | 2,1 s | 4 ms | 12,4 s |
 | 2026-11-23 | B | 111 | 36,1 s | 34,4 s | 62,8 s |
 | 2026-11-24 | B | 108 | 36,6 s | 32,8 s | 67,8 s |
 | 2026-11-25 | B | 109 | 39,8 s | 37,8 s | 69,4 s |
 | 2026-11-26 | B | 106 | 37,4 s | 33,4 s | 70,6 s |
 | 2026-11-27 | B | 102 | 34,1 s | 33,8 s | 63,9 s |
 
-El p50 de A es 0,0 s porque la mayoría de las atenciones es un pedido de billetera leído a la primera: el escaneo identifica y canjea en el mismo instante.
+El p50 de A es de pocos milisegundos (4 a 41 ms) porque la mayoría de las atenciones es un pedido de billetera leído a la primera: el escaneo identifica y canjea en una sola operación, y lo que se mide es el tiempo que tarda el servidor en procesarla (en el simulador, el tiempo real de la base de datos local; en producción sumaría la latencia de red).
 
 Por medio de pago (atenciones completadas; el medio sale de `payment_completed`, porque `identification_started` siempre dice `pending`):
 
 | Escenario | Medio | Completadas | Tiempo total promedio | Tramo de pago promedio |
 |---|---|---|---|---|
 | A | Efectivo | 61 | 16,5 s | 15,8 s |
-| A | Billetera | 538 | 0,9 s | 0,0 s |
+| A | Billetera | 538 | 0,9 s | 18 ms |
 | B | Efectivo | 353 | 49,8 s | 36,3 s |
-| B | Billetera | 183 | 11,7 s | 0,0 s |
+| B | Billetera | 183 | 11,7 s | 3 ms |
 
 Por método de identificación (`identification_completed`):
 
@@ -81,6 +81,8 @@ Por método de identificación (`identification_completed`):
 | A | `scan` | 558 | 0,0 s |
 | B | `manual` | 234 | 31,3 s |
 | B | `scan` | 348 | 0,4 s |
+
+Un escaneo válido al primer intento tiene identificación 0,0 s porque ese mismo intento abre la atención; el tiempo de procesamiento del servidor se registra en el canje (`payment_completed`).
 
 Errores y cancelaciones por motivo (consulta por escenario sobre `analytics_events`; `v_error_reasons` da el mismo desglose sumando los dos escenarios):
 
@@ -160,11 +162,11 @@ Antes, el operador presionaba "Iniciar atención" y recién ahí se identificaba
 | Tramo | A | B | Causa observada en los eventos |
 |---|---|---|---|
 | Identificación | 0,9 s | **12,8 s** | El código de barras no se lee y el operador lo tipea: el **40 %** de las identificaciones es `manual` (234 de 582) y tarda **31,3 s** contra 0,4 s por `scan`. Esa minoría concentra casi todo el tiempo de identificación. Las lecturas fallidas son 241 `invalid_format` y el tipeo suma 27 `order_not_found` (código mal escrito) |
-| Pago / confirmación | 1,6 s | **23,9 s** | **66 % de efectivo** (353 de 536): el tramo de pago en efectivo tarda **36,3 s** contra 0,0 s en billetera, y concentra prácticamente todo el tiempo de este tramo. Además, 32 atenciones se cancelan por `no_cash` |
+| Pago / confirmación | 1,6 s | **23,9 s** | **66 % de efectivo** (353 de 536): el tramo de pago en efectivo tarda **36,3 s** contra milisegundos en billetera (solo el procesamiento del servidor), y concentra prácticamente todo el tiempo de este tramo. Además, 32 atenciones se cancelan por `no_cash` |
 
 - Hay pedidos que no sirven: 27 `order_expired` y 25 `order_already_redeemed` (52 de los 320 errores de identificación). El estudiante muestra un pedido vencido o ya usado y hay que buscar otro.
 - Cancelaciones: 32 `no_cash`, 18 por `identification_failed` (el estudiante se fue sin lograr un escaneo válido y la atención se cerró a los 60 s) y 14 `student_left`, consistentes con una fila lenta y con el efectivo como punto de fricción.
-- La billetera también es más lenta en B (11,7 s contra 0,9 s en A), pero el tramo de pago es el mismo (0,0 s): toda la diferencia está en la identificación. Esto indica que, además del efectivo, **la lectura del código es el cuello de botella en los dos medios de pago**.
+- La billetera también es más lenta en B (11,7 s contra 0,9 s en A), pero el tramo de pago es el mismo (milisegundos de procesamiento del servidor): toda la diferencia está en la identificación. Esto indica que, además del efectivo, **la lectura del código es el cuello de botella en los dos medios de pago**.
 
 **Decisiones de producto (priorizadas por impacto esperado / esfuerzo):**
 

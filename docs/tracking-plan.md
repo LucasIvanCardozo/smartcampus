@@ -86,7 +86,7 @@ Un error de base de datos al buscar el pedido no genera este evento.
 - **Billetera:** **automático**, justo después de un escaneo válido (`identification_completed`). El cajero no presiona nada.
 - **Efectivo:** cuando el operador confirma en caja (Enter o botón "Confirmar"), después de cobrar el importe.
 
-En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa el pedido a `redeemed` se confirma; si falla, no se emite. El canje significa que se cobró y que se entregó la vianda: no hay un paso aparte de "registrar entrega".
+En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa el pedido a `redeemed` se confirma; si falla, no se emite. Su timestamp es el momento en que el servidor **terminó de procesar** el pedido (hora de la solicitud + tiempo de procesamiento medido), así que una atención nunca mide 0 ms. En el simulador, la hora es simulada pero el tiempo de procesamiento es el real de la base de datos. El canje significa que se cobró y que se entregó la vianda: no hay un paso aparte de "registrar entrega".
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
@@ -96,11 +96,11 @@ En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa
 | amount | decimal (ARS) | `4500.00` |
 | currency | text | `ARS` |
 | total_duration_ms | int | `11850` (= canje − primer intento de escaneo) → **valor de la métrica** |
-| payment_duration_ms | int | `8730` (= canje − identificación; ejemplo de efectivo. En billetera es el tiempo de ida y vuelta del sistema, del orden de 0,4 s) |
+| payment_duration_ms | int | `8730` (= canje − identificación; ejemplo de efectivo. En billetera es el tiempo que tarda el servidor en procesar el canje, del orden de milisegundos) |
 
 **Qué significa "pago completado" con pedidos:**
 - **Efectivo:** el operador cobra el importe en caja y confirma. Es el pago real, igual que antes.
-- **Billetera:** el dinero ya se descontó cuando el estudiante hizo el pedido en la app (pago anticipado). En caja no hay paso de confirmación: el escaneo válido canjea el pedido y es el momento en que se entrega la vianda. `identification_completed` y `payment_completed` se emiten uno detrás del otro y `payment_duration_ms` es solo el tiempo de ida y vuelta del sistema (~0,4 s en el simulador).
+- **Billetera:** el dinero ya se descontó cuando el estudiante hizo el pedido en la app (pago anticipado). En caja no hay paso de confirmación: el escaneo válido canjea el pedido y es el momento en que se entrega la vianda. `identification_completed` y `payment_completed` se emiten uno detrás del otro y `payment_duration_ms` es solo el tiempo que tarda el servidor en procesar el escaneo (milisegundos).
 
 **Por qué la métrica conserva su significado:** la métrica mide cuánto tiempo dura la atención en caja desde que empieza la identificación del estudiante (su primer escaneo) hasta que el pago queda cerrado, es decir, cuando el estudiante ya puede retirarse con su comida. Ese punto final sigue siendo `payment_completed` en los dos medios, y se emite solo si el canje se registró. **La definición de la métrica no cambia** (inicio de la identificación → pago completado; el inicio es el primer escaneo, ver evento 1). Lo que cambia es el contenido de ese tramo: con billetera ya no incluye el descuento del saldo ni un paso manual de confirmación, y eso es justamente la mejora de producto que se busca medir. Como los tiempos de efectivo y billetera ahora son distintos por diseño, la métrica se analiza también segmentada por `payment_method` (ver [scenarios.md](scenarios.md)).
 

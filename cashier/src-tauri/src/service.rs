@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgExecutor, PgPool, Row};
-use std::{collections::HashMap, sync::Mutex, sync::MutexGuard};
+use std::{collections::HashMap, sync::Mutex, sync::MutexGuard, time::Instant};
 use uuid::Uuid;
 
 pub const DEFAULT_DATABASE_URL: &str =
@@ -202,6 +202,7 @@ impl Core {
         if !matches!(method, "scan" | "manual") {
             return Err(CoreError::InvalidInput(format!("method {method}")));
         }
+        let processing = Instant::now();
         let service_id = self.attention_for(operator_id, now);
         let ident = match self.lookup_order(raw_input, now).await {
             Ok(ident) => ident,
@@ -241,7 +242,7 @@ impl Core {
             }),
         );
         if ident.payment_method == "wallet" {
-            let done = self.confirm_service(service_id, now).await?;
+            let done = self.confirm_measured(service_id, now, processing).await?;
             Ok(ScanOutcome::Delivered {
                 service_id,
                 code: done.code,
@@ -371,6 +372,18 @@ impl Core {
         service_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Redeemed, CoreError> {
+        self.confirm_measured(service_id, now, Instant::now()).await
+    }
+
+    /// `processing` is when the server started handling the request that ends with this redeem. The
+    /// `payment_completed` timestamp is `now` plus the real server processing time measured from it, so a
+    /// clean scan never measures 0 ms (in the simulator, `now` is simulated and the processing is real).
+    async fn confirm_measured(
+        &self,
+        service_id: Uuid,
+        now: DateTime<Utc>,
+        processing: Instant,
+    ) -> Result<Redeemed, CoreError> {
         let session = self.sessions().get(&service_id).cloned();
         let Some(session) = session else {
             // Gone: either this service already redeemed its order (repeated confirm) or it never existed.
@@ -396,18 +409,19 @@ impl Core {
         };
         match self.redeem(service_id, &session, &order, now).await {
             Ok(done) => {
-                // Only after the UPDATE succeeded.
+                // Only after the UPDATE succeeded, stamped with the time the server finished processing.
+                let paid_at = now + Duration::from_std(processing.elapsed()).unwrap_or_default();
                 self.emitter.emit(
                     "payment_completed",
                     service_id,
-                    now,
+                    paid_at,
                     json!({
                         "transaction_id": done.order_id,
                         "payment_method": done.payment_method,
                         "amount": done.amount_cents as f64 / 100.0,
                         "currency": "ARS",
-                        "total_duration_ms": (now - session.started_at).num_milliseconds(),
-                        "payment_duration_ms": (now - identified_at).num_milliseconds(),
+                        "total_duration_ms": (paid_at - session.started_at).num_milliseconds(),
+                        "payment_duration_ms": (paid_at - identified_at).num_milliseconds(),
                     }),
                 );
                 self.sessions().remove(&service_id);
