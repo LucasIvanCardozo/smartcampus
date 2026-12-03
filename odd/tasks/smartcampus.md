@@ -64,10 +64,13 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T4 | S4 — student_app (Flutter, Android+Linux) | writer C | be9b060 (done: analyze clean, 44/44 tests, linux + apk builds; not run against live API) |
 | T5 | S1,S2 — collect data: run simulator scenarios A/B + manual sanity | inline | data in DB (A: 600 svc avg 11.7 s; B: 625 svc avg 50.5 s); manual app sanity pending |
 | T6 | S1,S2,S3,S7 — docs: tracking plan, UML architecture, scenarios A/B, README | inline | 086e8cc (README pending) |
-| T7 | Risk items 2 (auth) + 4 (concurrent duplicate charge) — independent verify | gentle-ai-verify | — |
+| T7 | Risk items 2 (auth) + 4 (concurrent duplicate charge) — independent verify | gentle-ai-verify | PASS A+B (mutation-tested); regression tests d4b6b24; advisories accepted: login timing enumeration, empty 404 bodies |
 
 ## Log
 
 L1 — User request (verbatim): see the session's first message; key parts quoted in S1–S6. Hard rule: "Muy importante que no quiero sobreingenieria, este proyecto necesita ser funcional, no necesita sobre pensarse para ser ultra escalable."
 L2 — User decisions: backend "API Rust mínima + Tauri directo a DB"; analytics "Tabla propia en Postgres + dashboard SQL"; student platforms "Android + Linux"; data/docs "Simulador + docs en repo".
 L3 — Environment: Flutter 3.50.1, Dart MCP configured in `.pi/mcp.json`, Flutter/Dart skills in `.agents/skills`; local Postgres occupies 5432 → docker uses 5433.
+
+L4 — Quota pause: user said "se pausaron ambos agentes por el limite de la cuota, ya se recupero! volvelos a lanzar para que continuen su trabajo" → T2/T4 workers resumed and completed.
+L5 — T7 verifier: auth and duplicate-charge PASS; FOR UPDATE regression gap closed with tests/concurrency_probe.rs. Manual GUI click-through of cashier and student app left to the user.
