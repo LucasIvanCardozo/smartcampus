@@ -1,0 +1,43 @@
+@startuml sequence-payment
+title Atención con billetera — eventos del tracking plan
+skinparam shadowing false
+actor Operador
+participant "UI React" as UI
+participant "Core Rust\n(Servicio de atención)" as Core
+participant "Analytics Emitter\n(tarea background)" as Em
+database PostgreSQL as DB
+
+Operador -> UI : "Iniciar atención" (Billetera)
+UI -> Core : start_service(operator_id, wallet)
+Core ->> Em : identification_started
+Core --> UI : service_id
+Em ->> DB : INSERT analytics_events
+
+Operador -> UI : escanea DNI (lector = teclado)
+UI -> Core : identify_student(service_id, raw, scan)
+Core -> DB : SELECT student, wallet, price
+alt DNI inválido / inexistente / inactivo
+  Core ->> Em : identification_failed(error_reason)
+  Core --> UI : error (reintentar)
+else identificado
+  Core ->> Em : identification_completed(identification_duration_ms)
+  Core --> UI : estudiante, saldo, importe, saldo suficiente
+end
+
+Operador -> UI : "Confirmar cobro"
+UI -> Core : confirm_payment(service_id)
+Core -> DB : BEGIN; SELECT wallet FOR UPDATE
+alt saldo insuficiente / cobro duplicado
+  Core -> DB : ROLLBACK
+  Core ->> Em : payment_failed(error_reason)
+  Core --> UI : error
+else OK
+  Core -> DB : UPDATE wallet; INSERT operation (service_id UNIQUE);\nINSERT movement; COMMIT
+  Core ->> Em : payment_completed(total_duration_ms, payment_duration_ms)
+  Core --> UI : confirmación + transaction_id
+end
+Em ->> DB : INSERT analytics_events (en lote, fuera del flujo de cobro)
+Operador -> UI : "Registrar entrega"
+UI -> Core : register_delivery(operation_id)
+Core -> DB : UPDATE operations SET meal_delivered_at
+@enduml

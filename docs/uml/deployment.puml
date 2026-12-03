@@ -1,0 +1,21 @@
+@startuml deployment
+title SmartCampus — Diagrama de despliegue
+skinparam shadowing false
+node "Celular del estudiante\n(Android) o PC (Linux)" {
+  artifact "student_app" as A1
+}
+node "PC de caja del comedor" {
+  artifact "cashier (Tauri)" as A2
+  node "Lector infrarrojo DNI\n(PDF417, emula teclado)" as Scan
+}
+node "Servidor del campus" {
+  artifact "api (binario Rust :8080)" as A3
+  node "Docker" {
+    database "PostgreSQL 17 (:5433)" as PG
+  }
+}
+A1 --> A3 : HTTP/JSON (REST)
+A3 --> PG : TCP (sqlx)
+A2 --> PG : TCP (sqlx) — LAN del campus
+Scan --> A2 : USB HID
+@enduml

@@ -1,0 +1,59 @@
+@startuml data-model
+title SmartCampus — Modelo de datos
+hide circle
+skinparam shadowing false
+class students {
+  id : uuid <<PK>>
+  dni : text <<unique>>
+  legajo : text
+  full_name : text
+  email : text
+  password_hash : text (bcrypt)
+  active : bool
+}
+class wallets {
+  student_id : uuid <<PK,FK>>
+  balance_cents : bigint (>= 0)
+}
+class sessions {
+  token : text <<PK>>
+  student_id : uuid <<FK>>
+  expires_at : timestamptz
+}
+class operations {
+  id : uuid <<PK>> = transaction_id
+  service_id : uuid <<unique>>
+  student_id : uuid <<FK>>
+  operator_id : text
+  payment_method : cash|wallet
+  amount_cents : bigint
+  status : text
+  data_source : text
+  meal_delivered_at : timestamptz
+}
+class wallet_movements {
+  id : uuid <<PK>>
+  kind : topup_simulated|purchase
+  amount_cents : bigint
+  balance_after_cents : bigint
+  operation_id : uuid <<FK>>
+}
+class analytics_events {
+  event_id : uuid <<PK>>
+  event_name : text
+  service_id : uuid
+  occurred_at : timestamptz
+  data_source : text
+  properties : jsonb
+}
+class settings {
+  meal_price_cents : bigint
+  currency : text
+}
+students "1" -- "1" wallets
+students "1" -- "*" sessions
+students "1" -- "*" operations
+students "1" -- "*" wallet_movements
+operations "1" -- "0..1" wallet_movements
+operations "1" .. "*" analytics_events : service_id
+@enduml

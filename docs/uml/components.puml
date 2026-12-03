@@ -1,0 +1,60 @@
+@startuml components
+title SmartCampus — Diagrama de componentes
+skinparam componentStyle uml2
+skinparam shadowing false
+
+actor Estudiante
+actor "Operador (cajero)" as Operador
+
+package "student_app (Flutter / Dart)" {
+  [UI (pantallas)] as SUI
+  [Repositorio + ApiClient (http)] as SRepo
+  SUI --> SRepo
+}
+
+package "api (Rust · axum + sqlx)" {
+  [Rutas REST] as Routes
+  [Auth (sesiones Bearer)] as Auth
+  Routes --> Auth
+}
+
+package "cashier (Tauri)" {
+  [UI React / TS] as CUI
+  package "Core Rust" {
+    [Comandos Tauri (IPC)] as Cmd
+    [Servicio de atención] as Svc
+    [Parser DNI (PDF417)] as Dni
+    [Cobro / antidoble cobro] as Pay
+    [Analytics Emitter\n(cola mpsc + tarea background)] as Emitter
+    Cmd --> Svc
+    Svc --> Dni
+    Svc --> Pay
+    Svc ..> Emitter : emit(evento)\n<<async, no bloquea>>
+  }
+  CUI --> Cmd : invoke()
+}
+
+package "simulador (bin Rust)" {
+  [simulate] as Sim
+}
+
+database "PostgreSQL" {
+  [students / wallets / sessions] as TStud
+  [operations / wallet_movements] as TOps
+  [analytics_events] as TEv
+  [vistas de métricas\nv_metric_daily, v_service_outcomes,\nv_error_reasons] as Views
+  Views ..> TEv
+}
+
+Estudiante --> SUI
+Operador --> CUI
+SRepo --> Routes : HTTP/JSON REST\n(sincrónico)
+Auth --> TStud
+Routes --> TStud
+Routes --> TOps
+Pay --> TOps : transacción\n(SELECT … FOR UPDATE)
+Pay --> TStud
+Emitter --> TEv : INSERT\n(asincrónico)
+Sim --> Svc : mismo core,\nreloj simulado
+CUI ..> Views : pestaña Métricas
+@enduml
