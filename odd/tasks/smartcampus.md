@@ -89,6 +89,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs a4c63c3 |
 | T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | 4631cf9 (done: 18 tests, clippy OK, pnpm build OK, app starts; A 2.5 s, B 36.8 s; UI not clicked) |
 | T15 | S2 — payment_completed stamped after measured server processing (no 0 ms services); DB reset to seed + simulator data | inline | bdd1e78 (RED→GREEN, 19 tests; wallet p50 4 ms) |
+| T16 | S1 — TP U4 PDF (Typst) in TP/entrega/ | writer | — |
 
 ## Log
 
@@ -105,3 +106,4 @@ L9 — User: "perfectoi, igual quiero quitar un paso del flujo al escanear un pa
 L10 — User: "Bien, solo una cosa mas que quiero modificar con respecto al flujo de atencion: ..." (S10).
 L11 — User decisions: "Mantener una confirmación solo para efectivo"; "Primer intento de escaneo (Recomendado)".
 L12 — User: "1. si me parece bien, la latencia simulada deberia ser lo que tardaria en procesarse en el servidor 2. si la estuve probando, quiero que resetees la db (osea que queden los datos creados por vos)".
+L13 — User: "genial! ahora con todo lo que hicimos quiero que generes un pdf para el tp .../TP/OPT-EPS 2026 2C TP Real Entrega U4 Métricas II.pdf". Decisions: integrantes Lucas Cardozo, Santiago Lareu, Valentino Chiola, Augusto Sulsente, Joan Szapowalo; Grupo 1; materia Estrategias para productos de Software; sin docente ni universidad; sin capturas (demo en vivo); compacto ~8-10 páginas.
