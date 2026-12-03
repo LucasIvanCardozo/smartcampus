@@ -14,16 +14,16 @@ const EVENT_LABEL: Record<string, string> = {
 };
 
 const REASON_LABEL: Record<string, string> = {
-  invalid_format: "Lectura inválida",
-  student_not_found: "Estudiante no encontrado",
-  student_inactive: "Estudiante inactivo",
-  insufficient_balance: "Saldo insuficiente",
-  duplicate_charge: "Cobro duplicado",
-  possible_duplicate: "Posible duplicado",
-  student_not_identified: "Estudiante sin identificar",
+  invalid_format: "Código inválido",
+  order_not_found: "Pedido no encontrado",
+  order_already_redeemed: "Pedido ya entregado",
+  order_cancelled: "Pedido cancelado",
+  order_expired: "Pedido vencido",
+  order_not_identified: "Pedido sin identificar",
   db_error: "Error de base de datos",
   operator_cancelled: "Cancelado por el operador",
   student_left: "El estudiante se fue",
+  no_cash: "Sin efectivo",
   identification_failed: "No se pudo identificar",
 };
 

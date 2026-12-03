@@ -1,62 +1,82 @@
-//! Simulator: drives the same core functions as the app with a simulated clock and data_source "simulator".
+//! Simulator: creates orders like the student app would and drives the same core functions as the cashier
+//! app for the counter part, with a simulated clock and data_source "simulator".
 //!
 //! cargo run --bin simulate -- --scenario a|b [--days 5] [--per-day 120] [--start YYYY-MM-DD] [--seed N]
 //! cargo run --bin simulate -- --reset
-use cashier_lib::{error::CoreError, Core};
+use cashier_lib::{error::CoreError, service::CODE_ALPHABET, Core};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::{json, Map};
 use sqlx::Row;
-use std::collections::HashMap;
+use uuid::Uuid;
 
 const SIM_STUDENTS: i64 = 60;
-const POOR_STUDENTS: i64 = 6; // sim-1..sim-6 never have enough balance for a meal
 
-/// Behaviour of a scenario. Ranges are seconds.
+/// Behaviour of a scenario. Ranges are seconds, `_p` are probabilities.
 struct Params {
     wallet_p: f64,
+    /// The barcode cannot be read (low brightness, cracked screen): the operator types the code.
     scan_fail_p: f64,
-    wrong_dni_p: f64,
-    poor_p: f64,
+    /// The scanner reads a truncated code (invalid_format).
+    garble_p: f64,
+    /// The operator mistypes the code (order_not_found).
+    typo_p: f64,
+    /// The student shows an old order: expired or already redeemed.
+    stale_p: f64,
+    /// ...and leaves instead of looking for the right one.
+    stale_leave_p: f64,
     cancel_p: f64,
-    restart_cash_p: f64,
+    no_cash_p: f64,
     ident: (f64, f64),
     retry: (f64, f64),
-    payment: (f64, f64),
+    read_wait: (f64, f64),
+    typing: (f64, f64),
+    wallet_confirm: (f64, f64),
+    cash: (f64, f64),
     hiccup_p: f64,
     hiccup: (f64, f64),
 }
 
 fn params(scenario: &str) -> Params {
     if scenario == "A" {
-        // "Van bien": mostly wallet, scans succeed, short times.
+        // "Van bien": mostly prepaid wallet, barcodes scan at once, short times.
         Params {
-            wallet_p: 0.8,
+            wallet_p: 0.85,
             scan_fail_p: 0.06,
-            wrong_dni_p: 0.02,
-            poor_p: 0.0,
-            cancel_p: 0.02,
-            restart_cash_p: 0.5,
-            ident: (2.0, 6.0),
+            garble_p: 0.01,
+            typo_p: 0.03,
+            stale_p: 0.01,
+            stale_leave_p: 0.3,
+            cancel_p: 0.01,
+            no_cash_p: 0.02,
+            ident: (2.0, 4.0),
             retry: (3.0, 6.0),
-            payment: (3.0, 8.0),
-            hiccup_p: 0.2,
-            hiccup: (5.0, 15.0),
+            read_wait: (3.0, 5.0),
+            typing: (6.0, 12.0),
+            wallet_confirm: (1.0, 3.0),
+            cash: (10.0, 20.0),
+            hiccup_p: 0.15,
+            hiccup: (5.0, 12.0),
         }
     } else {
-        // "Van mal": scanner failures, manual retries, insufficient balance, cash-heavy, slow.
+        // "Van mal": unreadable barcodes -> slow manual typing, cash-heavy (counting change), old orders, students leave.
         Params {
-            wallet_p: 0.35,
-            scan_fail_p: 0.4,
-            wrong_dni_p: 0.12,
-            poor_p: 0.2,
-            cancel_p: 0.08,
-            restart_cash_p: 0.5,
-            ident: (8.0, 20.0),
-            retry: (12.0, 30.0),
-            payment: (12.0, 32.0),
+            wallet_p: 0.3,
+            scan_fail_p: 0.35,
+            garble_p: 0.08,
+            typo_p: 0.12,
+            stale_p: 0.08,
+            stale_leave_p: 0.3,
+            cancel_p: 0.05,
+            no_cash_p: 0.08,
+            ident: (4.0, 9.0),
+            retry: (8.0, 20.0),
+            read_wait: (4.0, 8.0),
+            typing: (12.0, 25.0),
+            wallet_confirm: (3.0, 8.0),
+            cash: (25.0, 40.0),
             hiccup_p: 0.2,
-            hiccup: (12.0, 30.0),
+            hiccup: (10.0, 25.0),
         }
     }
 }
@@ -154,14 +174,14 @@ async fn run(args: Args) -> Result<(), CoreError> {
     summary(&core, &scenario, &args).await
 }
 
-/// Deletes only simulator data and the simulator students.
+/// Deletes only simulator data: its events, orders (also of sim students), movements, wallets and students.
 async fn reset(core: &Core) -> Result<(), CoreError> {
     let mut tx = core.pool().begin().await?;
     let sim = "(SELECT id FROM students WHERE email LIKE 'sim-%@campus.edu')";
     for q in [
         "DELETE FROM analytics_events WHERE data_source = 'simulator'".to_string(),
-        format!("DELETE FROM wallet_movements WHERE student_id IN {sim} OR operation_id IN (SELECT id FROM operations WHERE data_source = 'simulator')"),
-        format!("DELETE FROM operations WHERE data_source = 'simulator' OR student_id IN {sim}"),
+        format!("DELETE FROM wallet_movements WHERE student_id IN {sim} OR order_id IN (SELECT id FROM orders WHERE data_source = 'simulator')"),
+        format!("DELETE FROM orders WHERE data_source = 'simulator' OR student_id IN {sim}"),
         format!("DELETE FROM wallets WHERE student_id IN {sim}"),
         format!("DELETE FROM sessions WHERE student_id IN {sim}"),
         "DELETE FROM students WHERE email LIKE 'sim-%@campus.edu'".to_string(),
@@ -173,12 +193,7 @@ async fn reset(core: &Core) -> Result<(), CoreError> {
     Ok(())
 }
 
-struct SimStudent {
-    dni: String,
-    poor: bool,
-}
-
-async fn ensure_students(core: &Core) -> Result<Vec<SimStudent>, CoreError> {
+async fn ensure_students(core: &Core) -> Result<Vec<Uuid>, CoreError> {
     sqlx::query(
         "INSERT INTO students (dni, legajo, full_name, email, password_hash)
          SELECT (90000000 + n)::text, 'SIM-' || lpad(n::text, 4, '0'), 'Simulado ' || n, 'sim-' || n || '@campus.edu', crypt('campus123', gen_salt('bf'))
@@ -187,26 +202,87 @@ async fn ensure_students(core: &Core) -> Result<Vec<SimStudent>, CoreError> {
     .bind(SIM_STUDENTS)
     .execute(core.pool())
     .await?;
+    // Plenty of balance: the simulated students never run out of money.
     sqlx::query(
         "INSERT INTO wallets (student_id, balance_cents)
-         SELECT id, CASE WHEN dni::bigint <= 90000000 + $1 THEN 100000 ELSE 10000000000 END
-         FROM students WHERE email LIKE 'sim-%@campus.edu' ON CONFLICT DO NOTHING",
+         SELECT id, 10000000000 FROM students WHERE email LIKE 'sim-%@campus.edu' ON CONFLICT DO NOTHING",
     )
-    .bind(POOR_STUDENTS)
     .execute(core.pool())
     .await?;
     let rows =
-        sqlx::query("SELECT dni FROM students WHERE email LIKE 'sim-%@campus.edu' ORDER BY dni")
+        sqlx::query("SELECT id FROM students WHERE email LIKE 'sim-%@campus.edu' ORDER BY dni")
             .fetch_all(core.pool())
             .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            let dni: String = r.get("dni");
-            let poor = dni.parse::<i64>().unwrap_or(0) <= 90000000 + POOR_STUDENTS;
-            SimStudent { dni, poor }
-        })
-        .collect())
+    Ok(rows.iter().map(|r| r.get("id")).collect())
+}
+
+/// Creates an order the way the student app does (S8): a wallet order debits the wallet atomically and
+/// records a `purchase` movement in the same transaction; a cash order only inserts the order.
+async fn create_order(
+    core: &Core,
+    rng: &mut StdRng,
+    student: Uuid,
+    wallet: bool,
+    created_at: DateTime<Utc>,
+    valid_until: DateTime<Utc>,
+) -> Result<String, CoreError> {
+    let price = core.meal_price().await?;
+    let mut tx = core.pool().begin().await?;
+    let balance_after: Option<i64> =
+        if wallet {
+            let after = sqlx::query_scalar(
+                "UPDATE wallets SET balance_cents = balance_cents - $2, updated_at = $3
+             WHERE student_id = $1 AND balance_cents >= $2 RETURNING balance_cents",
+            )
+            .bind(student)
+            .bind(price)
+            .bind(created_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Some(after.ok_or_else(|| {
+                CoreError::InvalidInput("simulated student has no balance".into())
+            })?)
+        } else {
+            None
+        };
+    let alphabet = CODE_ALPHABET.as_bytes();
+    let (order_id, code) = loop {
+        let tail: String = (0..6)
+            .map(|_| alphabet[rng.random_range(0..alphabet.len())] as char)
+            .collect();
+        let code = format!("SC-{tail}");
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO orders (code, student_id, payment_method, amount_cents, status, data_source, created_at, valid_until)
+             VALUES ($1, $2, $3, $4, $5, 'simulator', $6, $7) ON CONFLICT (code) DO NOTHING RETURNING id",
+        )
+        .bind(&code)
+        .bind(student)
+        .bind(if wallet { "wallet" } else { "cash" })
+        .bind(price)
+        .bind(if wallet { "paid" } else { "pending_cash" })
+        .bind(created_at)
+        .bind(valid_until)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = id {
+            break (id, code);
+        }
+    };
+    if let Some(after) = balance_after {
+        sqlx::query(
+            "INSERT INTO wallet_movements (student_id, kind, amount_cents, balance_after_cents, order_id, created_at)
+             VALUES ($1, 'purchase', $2, $3, $4, $5)",
+        )
+        .bind(student)
+        .bind(-price)
+        .bind(after)
+        .bind(order_id)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(code)
 }
 
 #[derive(Default)]
@@ -220,63 +296,82 @@ struct Stats {
 enum Outcome {
     Completed,
     Cancelled,
-    InsufficientBalance,
 }
 
 fn secs(rng: &mut StdRng, (a, b): (f64, f64)) -> Duration {
     Duration::milliseconds((rng.random_range(a..b) * 1000.0) as i64)
 }
 
-/// Realistic PDF417 string of the new DNI format.
-fn pdf417(dni: &str) -> String {
-    format!("00{dni}123@SIMULADO@ESTUDIANTE@M@{dni}@A@01/01/2000@01/01/2020@231")
+/// A code that is valid in shape but (almost certainly) belongs to no order: the operator mistyped it.
+fn typo(code: &str) -> String {
+    let mut chars: Vec<char> = code.chars().collect();
+    let last = chars.len() - 1;
+    chars[last] = if chars[last] == 'Z' { 'Y' } else { 'Z' };
+    chars.into_iter().collect()
 }
 
 /// One attention at the counter, driving the core with the simulated clock `t`.
+/// `stale` is an old order the student may show first (expired or already redeemed).
 async fn serve(
     core: &Core,
     rng: &mut StdRng,
     p: &Params,
-    student: &SimStudent,
+    code: &str,
     wallet: bool,
+    stale: Option<&str>,
     t: &mut DateTime<Utc>,
 ) -> Result<Outcome, CoreError> {
-    let start = *t;
-    let svc = core.start_service("sim-caja-1", if wallet { "wallet" } else { "cash" }, start)?;
-    let mut scan = true;
+    let svc = core.start_service("sim-caja-1", *t)?;
+    let mut showing_stale = stale.is_some();
+    let mut manual = false;
     let mut identified = false;
-    for attempt in 0..4 {
-        *t += secs(rng, if attempt == 0 { p.ident } else { p.retry });
-        let (raw, method) = if scan {
-            (
-                if rng.random_bool(p.scan_fail_p) {
-                    "%&/(garbled)".to_string()
-                } else {
-                    pdf417(&student.dni)
-                },
-                "scan",
-            )
+    for attempt in 0..5 {
+        let shown = if showing_stale {
+            stale.unwrap_or(code)
         } else {
-            (
-                if rng.random_bool(p.wrong_dni_p) {
-                    "70000000".to_string()
-                } else {
-                    student.dni.clone()
-                },
-                "manual",
-            )
+            code
         };
-        match core.identify_student(svc, &raw, method, *t).await {
+        *t += secs(rng, if attempt == 0 { p.ident } else { p.retry });
+        let (raw, method) = if !manual && rng.random_bool(p.scan_fail_p) {
+            // The scanner reads nothing: wait, then the operator types the short code.
+            *t += secs(rng, p.read_wait) + secs(rng, p.typing);
+            manual = true;
+            (shown.to_string(), "manual")
+        } else if manual {
+            *t += secs(rng, p.typing);
+            (shown.to_string(), "manual")
+        } else if rng.random_bool(p.garble_p) {
+            manual = true; // truncated read: the operator falls back to typing
+            (shown[..shown.len() - 2].to_string(), "scan")
+        } else {
+            (shown.to_string(), "scan")
+        };
+        let raw = if method == "manual" && rng.random_bool(p.typo_p) {
+            typo(&raw)
+        } else {
+            raw
+        };
+        match core.identify_order(svc, &raw, method, *t).await {
             Ok(_) => {
                 identified = true;
                 break;
             }
-            Err(_) => scan = false, // the operator types the DNI by hand
+            Err(CoreError::Db(e)) => return Err(CoreError::Db(e)),
+            Err(_) if showing_stale && raw == shown => {
+                // The old order was rejected: the student leaves or looks for the right one.
+                if rng.random_bool(p.stale_leave_p) {
+                    *t += secs(rng, (2.0, 8.0));
+                    core.cancel_service(svc, "student_left", *t)?;
+                    return Ok(Outcome::Cancelled);
+                }
+                showing_stale = false;
+            }
+            Err(_) => {}
         }
     }
     if !identified {
-        core.cancel_service(svc, "identification_failed", *t + Duration::seconds(2))?;
         *t += Duration::seconds(2);
+        core.cancel_service(svc, "identification_failed", *t)?;
         return Ok(Outcome::Cancelled);
     }
     if rng.random_bool(p.cancel_p) {
@@ -284,17 +379,17 @@ async fn serve(
         core.cancel_service(svc, "student_left", *t)?;
         return Ok(Outcome::Cancelled);
     }
-    *t += secs(rng, p.payment);
+    *t += secs(rng, if wallet { p.wallet_confirm } else { p.cash });
+    if !wallet && rng.random_bool(p.no_cash_p) {
+        *t += secs(rng, (3.0, 8.0));
+        core.cancel_service(svc, "no_cash", *t)?;
+        return Ok(Outcome::Cancelled);
+    }
     if rng.random_bool(p.hiccup_p) {
         *t += secs(rng, p.hiccup);
     }
-    match core.confirm_payment(svc, false, *t).await {
+    match core.confirm_service(svc, *t).await {
         Ok(_) => Ok(Outcome::Completed),
-        Err(CoreError::InsufficientBalance) => {
-            *t += secs(rng, (3.0, 8.0));
-            core.cancel_service(svc, "insufficient_balance", *t)?;
-            Ok(Outcome::InsufficientBalance)
-        }
         Err(_) => {
             core.cancel_service(svc, "operator_cancelled", *t)?;
             Ok(Outcome::Cancelled)
@@ -317,65 +412,62 @@ fn arrival_offset_secs(rng: &mut StdRng) -> f64 {
 async fn simulate(core: &Core, scenario: &str, args: &Args) -> Result<(), CoreError> {
     let p = params(scenario);
     let students = ensure_students(core).await?;
-    let rich: Vec<&SimStudent> = students.iter().filter(|s| !s.poor).collect();
-    let poor: Vec<&SimStudent> = students.iter().filter(|s| s.poor).collect();
     let mut rng = StdRng::seed_from_u64(args.seed);
     let mut day = args.start.unwrap_or_else(|| default_start(scenario));
     let mut stats = Stats::default();
-    let mut last_served: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut redeemed: Vec<String> = Vec::new();
     let mut days_done = 0;
     while days_done < args.days {
         if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
             day = day.succ_opt().unwrap();
             continue;
         }
-        // 12:00 in Argentina (UTC-3, no DST) is 15:00 UTC.
+        // 12:00 in Argentina (UTC-3, no DST) is 15:00 UTC; the day ends (orders expire) at 03:00 UTC of the next day.
         let noon = day.and_hms_opt(15, 0, 0).unwrap().and_utc();
+        let valid_until = noon + Duration::hours(12);
+        let prev_day_end = noon - Duration::hours(12);
         let mut arrivals: Vec<f64> = (0..args.per_day)
             .map(|_| arrival_offset_secs(&mut rng))
             .collect();
         arrivals.sort_by(f64::total_cmp);
         let mut free_at = noon;
         for offset in arrivals {
-            let mut t = (noon + Duration::milliseconds((offset * 1000.0) as i64)).max(free_at);
-            let mut wallet = rng.random_bool(p.wallet_p);
-            let pool = if wallet && !poor.is_empty() && rng.random_bool(p.poor_p) {
-                &poor
-            } else {
-                &rich
-            };
-            // Avoid students served within the duplicate window (that is a different, tested flow).
-            let student = (0..20)
-                .map(|_| pool[rng.random_range(0..pool.len())])
-                .find(|s| {
-                    last_served
-                        .get(&s.dni)
-                        .is_none_or(|at| (t - *at).num_seconds() > 150)
-                })
-                .unwrap_or(pool[0]);
-            loop {
-                let start = t;
-                stats.services += 1;
-                match serve(core, &mut rng, &p, student, wallet, &mut t).await? {
-                    Outcome::Completed => {
-                        stats.completed += 1;
-                        stats.durations_ms.push((t - start).num_milliseconds());
-                        last_served.insert(student.dni.clone(), t);
-                        break;
-                    }
-                    Outcome::Cancelled => {
-                        stats.cancelled += 1;
-                        break;
-                    }
-                    Outcome::InsufficientBalance => {
-                        stats.cancelled += 1;
-                        // The operator may start again and charge cash.
-                        if !wallet || !rng.random_bool(p.restart_cash_p) {
-                            break;
-                        }
-                        wallet = false;
+            let arrival = noon + Duration::milliseconds((offset * 1000.0) as i64);
+            let student = students[rng.random_range(0..students.len())];
+            let wallet = rng.random_bool(p.wallet_p);
+            // The student created the order a few minutes before arriving.
+            let created_at = arrival - secs(&mut rng, (300.0, 3600.0));
+            let code =
+                create_order(core, &mut rng, student, wallet, created_at, valid_until).await?;
+            let stale = if rng.random_bool(p.stale_p) {
+                // An old order from the previous day (expired), or one that was already redeemed.
+                match redeemed.last() {
+                    Some(old) if rng.random_bool(0.4) => Some(old.clone()),
+                    _ => {
+                        let at = prev_day_end - Duration::hours(2);
+                        let old_wallet = rng.random_bool(0.5);
+                        Some(
+                            create_order(core, &mut rng, student, old_wallet, at, prev_day_end)
+                                .await?,
+                        )
                     }
                 }
+            } else {
+                None
+            };
+            let mut t = arrival.max(free_at);
+            let start = t;
+            stats.services += 1;
+            match serve(core, &mut rng, &p, &code, wallet, stale.as_deref(), &mut t).await? {
+                Outcome::Completed => {
+                    stats.completed += 1;
+                    stats.durations_ms.push((t - start).num_milliseconds());
+                    redeemed.push(code);
+                    if redeemed.len() > 50 {
+                        redeemed.remove(0);
+                    }
+                }
+                Outcome::Cancelled => stats.cancelled += 1,
             }
             free_at = t;
         }

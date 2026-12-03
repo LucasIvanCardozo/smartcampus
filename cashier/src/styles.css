@@ -34,3 +34,5 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e1e6ec; }
 .cards { display: flex; gap: 12px; flex-wrap: wrap; }
 .card { border: 1px solid #d0d7df; border-radius: 8px; padding: 12px; min-width: 220px; }
 .big-number { font-size: 2rem; font-weight: 700; color: #1e5aa0; }
+.big-badge { display: inline-block; font-size: 1.5rem; padding: 12px 24px; border-radius: 10px; }
+.badge.cash { background: #b36b00; }

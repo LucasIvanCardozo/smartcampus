@@ -6,15 +6,12 @@ use std::fmt;
 pub enum CoreError {
     InvalidInput(String),
     ServiceNotFound,
-    StudentNotFound,
     InvalidFormat,
-    StudentInactive,
-    StudentNotIdentified,
-    InsufficientBalance,
-    DuplicateCharge,
-    PossibleDuplicate,
-    OperationNotFound,
-    AlreadyDelivered,
+    OrderNotFound,
+    OrderAlreadyRedeemed,
+    OrderCancelled,
+    OrderExpired,
+    OrderNotIdentified,
     Db(String),
 }
 
@@ -23,15 +20,12 @@ impl CoreError {
         match self {
             CoreError::InvalidInput(_) => "invalid_input",
             CoreError::ServiceNotFound => "service_not_found",
-            CoreError::StudentNotFound => "student_not_found",
             CoreError::InvalidFormat => "invalid_format",
-            CoreError::StudentInactive => "student_inactive",
-            CoreError::StudentNotIdentified => "student_not_identified",
-            CoreError::InsufficientBalance => "insufficient_balance",
-            CoreError::DuplicateCharge => "duplicate_charge",
-            CoreError::PossibleDuplicate => "possible_duplicate",
-            CoreError::OperationNotFound => "operation_not_found",
-            CoreError::AlreadyDelivered => "already_delivered",
+            CoreError::OrderNotFound => "order_not_found",
+            CoreError::OrderAlreadyRedeemed => "order_already_redeemed",
+            CoreError::OrderCancelled => "order_cancelled",
+            CoreError::OrderExpired => "order_expired",
+            CoreError::OrderNotIdentified => "order_not_identified",
             CoreError::Db(_) => "db_error",
         }
     }

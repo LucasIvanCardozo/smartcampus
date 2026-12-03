@@ -1,6 +1,5 @@
 pub mod analytics;
 mod commands;
-pub mod dni;
 pub mod error;
 pub mod service;
 

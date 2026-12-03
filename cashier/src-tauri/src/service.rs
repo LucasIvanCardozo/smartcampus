@@ -1,5 +1,5 @@
-use crate::{analytics::Emitter, dni, error::CoreError};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use crate::{analytics::Emitter, error::CoreError};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgExecutor, PgPool, Row};
@@ -8,53 +8,73 @@ use uuid::Uuid;
 
 pub const DEFAULT_DATABASE_URL: &str =
     "postgres://smartcampus:smartcampus@localhost:5433/smartcampus";
-/// A completed purchase by the same student within this window is a possible duplicate.
-pub const RECENT_WINDOW_SECS: i64 = 120;
+/// Characters of an order code (no 0/O/1/I). Codes look like `SC-7K4P2Q`.
+pub const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const CODE_PREFIX: &str = "SC-";
+const CODE_LEN: usize = 6;
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct Student {
-    pub id: Uuid,
-    pub full_name: String,
-    pub dni: String,
-    pub legajo: String,
+/// The order a service identified (what the counter will redeem).
+#[derive(Debug, Clone)]
+struct IdentifiedOrder {
+    id: Uuid,
+    payment_method: String,
 }
 
 /// An in-progress attention at the counter. Kept in memory only.
 #[derive(Debug, Clone)]
 struct ServiceSession {
-    service_id: Uuid,
     operator_id: String,
-    payment_method: String,
     started_at: DateTime<Utc>,
     identified_at: Option<DateTime<Utc>>,
-    student: Option<Student>,
+    order: Option<IdentifiedOrder>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct Identification {
-    pub student: Student,
-    pub balance_cents: i64,
-    pub amount_cents: i64,
-    pub sufficient_balance: bool,
-    pub recent_purchase_seconds_ago: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Operation {
-    pub id: Uuid,
-    pub amount_cents: i64,
+pub struct Identified {
+    pub order_id: Uuid,
+    pub code: String,
+    pub student_name: String,
+    pub legajo: String,
     pub payment_method: String,
-    pub balance_after_cents: Option<i64>,
+    pub amount_cents: i64,
+    /// Stored status: `paid` (wallet) or `pending_cash`.
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Redeemed {
+    pub order_id: Uuid,
+    pub code: String,
+    pub payment_method: String,
+    pub amount_cents: i64,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct RecentOperation {
-    pub id: Uuid,
+    pub order_id: Uuid,
+    pub code: String,
     pub student_name: String,
     pub payment_method: String,
     pub amount_cents: i64,
-    pub created_at: DateTime<Utc>,
-    pub delivered: bool,
+    pub redeemed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct OpenOrder {
+    pub code: String,
+    pub student_name: String,
+    pub payment_method: String,
+}
+
+/// Canonical form of a typed or scanned code: trimmed, uppercase, `SC-` prefix optional.
+fn normalize_code(raw: &str) -> Result<String, CoreError> {
+    let upper = raw.trim().to_uppercase();
+    let tail = upper.strip_prefix(CODE_PREFIX).unwrap_or(&upper);
+    if tail.chars().count() == CODE_LEN && tail.chars().all(|c| CODE_ALPHABET.contains(c)) {
+        Ok(format!("{CODE_PREFIX}{tail}"))
+    } else {
+        Err(CoreError::InvalidFormat)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -135,52 +155,42 @@ impl Core {
         self.services.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn start_service(
-        &self,
-        operator_id: &str,
-        payment_method: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Uuid, CoreError> {
-        if !matches!(payment_method, "cash" | "wallet") {
-            return Err(CoreError::InvalidInput(format!(
-                "payment_method {payment_method}"
-            )));
-        }
+    /// The payment method is unknown until an order is scanned, hence `pending`.
+    pub fn start_service(&self, operator_id: &str, now: DateTime<Utc>) -> Result<Uuid, CoreError> {
         let service_id = Uuid::new_v4();
         self.sessions().insert(
             service_id,
             ServiceSession {
-                service_id,
                 operator_id: operator_id.to_string(),
-                payment_method: payment_method.to_string(),
                 started_at: now,
                 identified_at: None,
-                student: None,
+                order: None,
             },
         );
         self.emitter.emit(
             "identification_started",
             service_id,
             now,
-            json!({ "payment_method": payment_method, "operator_id": operator_id }),
+            json!({ "payment_method": "pending", "operator_id": operator_id }),
         );
         Ok(service_id)
     }
 
-    pub async fn identify_student(
+    /// Identifies the order by its code. Failures emit `identification_failed` and keep the service open.
+    pub async fn identify_order(
         &self,
         service_id: Uuid,
         raw_input: &str,
         method: &str,
         now: DateTime<Utc>,
-    ) -> Result<Identification, CoreError> {
+    ) -> Result<Identified, CoreError> {
         if !matches!(method, "scan" | "manual") {
             return Err(CoreError::InvalidInput(format!("method {method}")));
         }
         if !self.sessions().contains_key(&service_id) {
             return Err(CoreError::ServiceNotFound);
         }
-        match self.lookup_student(raw_input, now).await {
+        match self.lookup_order(raw_input, now).await {
             Ok(ident) => {
                 let started_at = {
                     let mut sessions = self.sessions();
@@ -188,22 +198,26 @@ impl Core {
                         .get_mut(&service_id)
                         .ok_or(CoreError::ServiceNotFound)?;
                     session.identified_at = Some(now);
-                    session.student = Some(ident.student.clone());
+                    session.order = Some(IdentifiedOrder {
+                        id: ident.order_id,
+                        payment_method: ident.payment_method.clone(),
+                    });
                     session.started_at
                 };
                 self.emitter.emit(
                     "identification_completed",
                     service_id,
                     now,
-                    json!({ "identification_duration_ms": (now - started_at).num_milliseconds(), "identification_method": method }),
+                    json!({
+                        "identification_duration_ms": (now - started_at).num_milliseconds(),
+                        "identification_method": method,
+                        "order_id": ident.order_id,
+                        "payment_method": ident.payment_method,
+                    }),
                 );
                 Ok(ident)
             }
-            Err(
-                e @ (CoreError::StudentNotFound
-                | CoreError::InvalidFormat
-                | CoreError::StudentInactive),
-            ) => {
+            Err(e) if !matches!(e, CoreError::Db(_)) => {
                 self.emitter.emit(
                     "identification_failed",
                     service_id,
@@ -216,92 +230,126 @@ impl Core {
         }
     }
 
-    async fn lookup_student(
+    async fn lookup_order(
         &self,
         raw_input: &str,
         now: DateTime<Utc>,
-    ) -> Result<Identification, CoreError> {
-        let dni = dni::parse_dni(raw_input)?;
+    ) -> Result<Identified, CoreError> {
+        let code = normalize_code(raw_input)?;
         let row = sqlx::query(
-            "SELECT s.id, s.full_name, s.dni, s.legajo, s.active, COALESCE(w.balance_cents, 0) AS balance_cents
-             FROM students s LEFT JOIN wallets w ON w.student_id = s.id WHERE s.dni = $1",
+            "SELECT o.id, o.code, o.payment_method, o.amount_cents, o.status, o.valid_until, s.full_name, s.legajo
+             FROM orders o JOIN students s ON s.id = o.student_id WHERE o.code = $1",
         )
-        .bind(&dni)
+        .bind(&code)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or(CoreError::StudentNotFound)?;
-        if !row.get::<bool, _>("active") {
-            return Err(CoreError::StudentInactive);
-        }
-        let student = Student {
-            id: row.get("id"),
-            full_name: row.get("full_name"),
-            dni: row.get("dni"),
+        .ok_or(CoreError::OrderNotFound)?;
+        let status: String = row.get("status");
+        let valid_until: DateTime<Utc> = row.get("valid_until");
+        open_order_check(&status, valid_until, now)?;
+        Ok(Identified {
+            order_id: row.get("id"),
+            code: row.get("code"),
+            student_name: row.get("full_name"),
             legajo: row.get("legajo"),
-        };
-        let balance_cents: i64 = row.get("balance_cents");
-        let amount_cents = meal_price(&self.pool).await?;
-        let recent = recent_purchase(&self.pool, student.id, now).await?;
-        Ok(Identification {
-            student,
-            balance_cents,
-            amount_cents,
-            sufficient_balance: balance_cents >= amount_cents,
-            recent_purchase_seconds_ago: recent.map(|at| (now - at).num_seconds()),
+            payment_method: row.get("payment_method"),
+            amount_cents: row.get("amount_cents"),
+            status,
         })
     }
 
-    pub async fn confirm_payment(
+    /// Redeems the identified order: payment done and meal delivered. One atomic UPDATE decides the winner
+    /// when several services race for the same order.
+    pub async fn confirm_service(
         &self,
         service_id: Uuid,
-        allow_repeat: bool,
         now: DateTime<Utc>,
-    ) -> Result<Operation, CoreError> {
+    ) -> Result<Redeemed, CoreError> {
         let session = self.sessions().get(&service_id).cloned();
         let Some(session) = session else {
-            // The service is gone: either it was already charged (duplicate confirm) or it never existed.
+            // Gone: either this service already redeemed its order (repeated confirm) or it never existed.
             let method: Option<String> =
-                sqlx::query_scalar("SELECT payment_method FROM operations WHERE service_id = $1")
+                sqlx::query_scalar("SELECT payment_method FROM orders WHERE service_id = $1")
                     .bind(service_id)
                     .fetch_optional(&self.pool)
                     .await?;
             return match method {
                 Some(method) => {
-                    self.payment_failed(service_id, &method, &CoreError::DuplicateCharge, now);
-                    Err(CoreError::DuplicateCharge)
+                    let e = CoreError::OrderAlreadyRedeemed;
+                    self.payment_failed(service_id, &method, &e, now);
+                    Err(e)
                 }
                 None => Err(CoreError::ServiceNotFound),
             };
         };
-        let (Some(student), Some(identified_at)) = (session.student.clone(), session.identified_at)
+        let (Some(order), Some(identified_at)) = (session.order.clone(), session.identified_at)
         else {
-            let e = CoreError::StudentNotIdentified;
-            self.payment_failed(service_id, &session.payment_method, &e, now);
+            let e = CoreError::OrderNotIdentified;
+            self.payment_failed(service_id, "pending", &e, now);
             return Err(e);
         };
-        match self.charge(&session, &student, allow_repeat, now).await {
-            Ok(op) => {
-                // Only after the DB transaction committed.
+        match self.redeem(service_id, &session, &order, now).await {
+            Ok(done) => {
+                // Only after the UPDATE succeeded.
                 self.emitter.emit(
                     "payment_completed",
                     service_id,
                     now,
                     json!({
-                        "transaction_id": op.id,
-                        "payment_method": op.payment_method,
-                        "amount": op.amount_cents as f64 / 100.0,
+                        "transaction_id": done.order_id,
+                        "payment_method": done.payment_method,
+                        "amount": done.amount_cents as f64 / 100.0,
                         "currency": "ARS",
                         "total_duration_ms": (now - session.started_at).num_milliseconds(),
                         "payment_duration_ms": (now - identified_at).num_milliseconds(),
                     }),
                 );
                 self.sessions().remove(&service_id);
-                Ok(op)
+                Ok(done)
             }
             Err(e) => {
-                self.payment_failed(service_id, &session.payment_method, &e, now);
+                self.payment_failed(service_id, &order.payment_method, &e, now);
                 Err(e)
             }
+        }
+    }
+
+    async fn redeem(
+        &self,
+        service_id: Uuid,
+        session: &ServiceSession,
+        order: &IdentifiedOrder,
+        now: DateTime<Utc>,
+    ) -> Result<Redeemed, CoreError> {
+        let won = sqlx::query(
+            "UPDATE orders SET status = 'redeemed', redeemed_at = $1, service_id = $2, operator_id = $3
+             WHERE id = $4 AND status IN ('paid', 'pending_cash') AND valid_until > $1
+             RETURNING id, code, payment_method, amount_cents",
+        )
+        .bind(now)
+        .bind(service_id)
+        .bind(&session.operator_id)
+        .bind(order.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(r) = won {
+            return Ok(Redeemed {
+                order_id: r.get("id"),
+                code: r.get("code"),
+                payment_method: r.get("payment_method"),
+                amount_cents: r.get("amount_cents"),
+            });
+        }
+        // Lost: re-read the order to report the precise reason.
+        let row = sqlx::query("SELECT status, valid_until FROM orders WHERE id = $1")
+            .bind(order.id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(CoreError::OrderNotFound)?;
+        match open_order_check(&row.get::<String, _>("status"), row.get("valid_until"), now) {
+            Err(e) => Err(e),
+            // Still open although the UPDATE matched nothing: should not happen; never redeem blindly.
+            Ok(()) => Err(CoreError::OrderAlreadyRedeemed),
         }
     }
 
@@ -318,92 +366,6 @@ impl Core {
             now,
             json!({ "payment_method": payment_method, "error_reason": e.code() }),
         );
-    }
-
-    /// One DB transaction. The student's wallet row is locked first (also for cash, as a per-student mutex),
-    /// so concurrent confirms are serialized; `operations.service_id UNIQUE` is the final guard.
-    async fn charge(
-        &self,
-        s: &ServiceSession,
-        student: &Student,
-        allow_repeat: bool,
-        now: DateTime<Utc>,
-    ) -> Result<Operation, CoreError> {
-        let mut tx = self.pool.begin().await?;
-        let balance: i64 = sqlx::query_scalar(
-            "SELECT balance_cents FROM wallets WHERE student_id = $1 FOR UPDATE",
-        )
-        .bind(student.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(0);
-        let already: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM operations WHERE service_id = $1)")
-                .bind(s.service_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if already {
-            return Err(CoreError::DuplicateCharge);
-        }
-        if !allow_repeat && recent_purchase(&mut *tx, student.id, now).await?.is_some() {
-            return Err(CoreError::PossibleDuplicate);
-        }
-        let price = meal_price(&mut *tx).await?;
-        let wallet = s.payment_method == "wallet";
-        if wallet && balance < price {
-            return Err(CoreError::InsufficientBalance);
-        }
-        let op_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO operations (id, service_id, student_id, operator_id, payment_method, amount_cents, data_source, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(op_id)
-        .bind(s.service_id)
-        .bind(student.id)
-        .bind(&s.operator_id)
-        .bind(&s.payment_method)
-        .bind(price)
-        .bind(&self.data_source)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| match e.as_database_error() {
-            Some(d) if d.is_unique_violation() => CoreError::DuplicateCharge,
-            _ => CoreError::from(e),
-        })?;
-        let balance_after = if wallet {
-            let after = balance - price;
-            sqlx::query(
-                "UPDATE wallets SET balance_cents = $2, updated_at = $3 WHERE student_id = $1",
-            )
-            .bind(student.id)
-            .bind(after)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO wallet_movements (student_id, kind, amount_cents, balance_after_cents, operation_id, created_at)
-                 VALUES ($1, 'purchase', $2, $3, $4, $5)",
-            )
-            .bind(student.id)
-            .bind(-price)
-            .bind(after)
-            .bind(op_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            Some(after)
-        } else {
-            None
-        };
-        tx.commit().await?;
-        Ok(Operation {
-            id: op_id,
-            amount_cents: price,
-            payment_method: s.payment_method.clone(),
-            balance_after_cents: balance_after,
-        })
     }
 
     pub fn cancel_service(
@@ -424,42 +386,31 @@ impl Core {
         Ok(())
     }
 
-    /// Sets `meal_delivered_at` once; a second call (or an unknown operation) is an error.
-    pub async fn register_delivery(
-        &self,
-        operation_id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<(), CoreError> {
-        let done = sqlx::query("UPDATE operations SET meal_delivered_at = $2 WHERE id = $1 AND meal_delivered_at IS NULL")
-            .bind(operation_id)
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        if done.rows_affected() == 1 {
-            return Ok(());
-        }
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM operations WHERE id = $1)")
-                .bind(operation_id)
-                .fetch_one(&self.pool)
-                .await?;
-        Err(if exists {
-            CoreError::AlreadyDelivered
-        } else {
-            CoreError::OperationNotFound
-        })
-    }
-
-    /// Latest operations of this core's data source.
+    /// Latest redeemed orders. The simulator core sees simulator orders, the app sees the real ones.
     pub async fn recent_operations(&self, limit: i64) -> Result<Vec<RecentOperation>, CoreError> {
         Ok(sqlx::query_as(
-            "SELECT o.id, s.full_name AS student_name, o.payment_method, o.amount_cents, o.created_at,
-                    (o.meal_delivered_at IS NOT NULL) AS delivered
-             FROM operations o JOIN students s ON s.id = o.student_id
-             WHERE o.data_source = $1 ORDER BY o.created_at DESC LIMIT $2",
+            "SELECT o.id AS order_id, o.code, s.full_name AS student_name, o.payment_method, o.amount_cents, o.redeemed_at
+             FROM orders o JOIN students s ON s.id = o.student_id
+             WHERE o.status = 'redeemed' AND (o.data_source = 'simulator') = ($1 = 'simulator')
+             ORDER BY o.redeemed_at DESC LIMIT $2",
         )
         .bind(&self.data_source)
         .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Open, non-expired orders (for the demo "Simular escaneo" list).
+    pub async fn open_orders_today(&self, now: DateTime<Utc>) -> Result<Vec<OpenOrder>, CoreError> {
+        Ok(sqlx::query_as(
+            "SELECT o.code, s.full_name AS student_name, o.payment_method
+             FROM orders o JOIN students s ON s.id = o.student_id
+             WHERE o.status IN ('paid', 'pending_cash') AND o.valid_until > $1
+               AND (o.data_source = 'simulator') = ($2 = 'simulator')
+             ORDER BY o.created_at DESC LIMIT 20",
+        )
+        .bind(now)
+        .bind(&self.data_source)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -505,24 +456,24 @@ impl Core {
     }
 }
 
+/// Maps an order's stored status + validity to the identification/redemption failure it implies.
+fn open_order_check(
+    status: &str,
+    valid_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(), CoreError> {
+    match status {
+        "redeemed" => Err(CoreError::OrderAlreadyRedeemed),
+        "cancelled" => Err(CoreError::OrderCancelled),
+        _ if valid_until <= now => Err(CoreError::OrderExpired),
+        _ => Ok(()),
+    }
+}
+
 async fn meal_price(db: impl PgExecutor<'_>) -> Result<i64, CoreError> {
     Ok(
         sqlx::query_scalar("SELECT meal_price_cents FROM settings WHERE id = 1")
             .fetch_one(db)
             .await?,
     )
-}
-
-/// Creation time of the student's latest completed operation within the last RECENT_WINDOW_SECS.
-async fn recent_purchase(
-    db: impl PgExecutor<'_>,
-    student_id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, CoreError> {
-    Ok(sqlx::query_scalar("SELECT MAX(created_at) FROM operations WHERE student_id = $1 AND created_at > $2 AND created_at <= $3")
-        .bind(student_id)
-        .bind(now - Duration::seconds(RECENT_WINDOW_SECS))
-        .bind(now)
-        .fetch_one(db)
-        .await?)
 }

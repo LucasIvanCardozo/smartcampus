@@ -2,23 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type PaymentMethod = "cash" | "wallet";
 
-export type Student = { id: string; full_name: string; dni: string; legajo: string };
-export type Identification = {
-  student: Student;
-  balance_cents: number;
+export type Identified = {
+  order_id: string;
+  code: string;
+  student_name: string;
+  legajo: string;
+  payment_method: PaymentMethod;
   amount_cents: number;
-  sufficient_balance: boolean;
-  recent_purchase_seconds_ago: number | null;
+  status: "paid" | "pending_cash";
 };
-export type Operation = { id: string; amount_cents: number; payment_method: PaymentMethod; balance_after_cents: number | null };
+export type Redeemed = { order_id: string; code: string; payment_method: PaymentMethod; amount_cents: number };
 export type RecentOperation = {
-  id: string;
+  order_id: string;
+  code: string;
   student_name: string;
   payment_method: PaymentMethod;
   amount_cents: number;
-  created_at: string;
-  delivered: boolean;
+  redeemed_at: string;
 };
+export type OpenOrder = { code: string; student_name: string; payment_method: PaymentMethod };
 export type DailyMetric = {
   day: string;
   data_source: string;
@@ -42,16 +44,13 @@ export type MetricsSummary = { today: string; daily: DailyMetric[]; outcomes: Ou
 export type AppError = { code: string; message: string };
 
 const ERROR_TEXT: Record<string, string> = {
-  student_not_found: "No se encontró ningún estudiante con ese DNI.",
-  invalid_format: "No se pudo leer el DNI. Reintentá el escaneo o ingresalo a mano.",
-  student_inactive: "El estudiante está inactivo y no puede ser atendido.",
-  insufficient_balance: "Saldo insuficiente en la billetera.",
-  duplicate_charge: "Esta atención ya fue cobrada. No se cobró de nuevo.",
-  possible_duplicate: "Este estudiante ya tiene una compra reciente.",
-  student_not_identified: "Primero hay que identificar al estudiante.",
+  invalid_format: "Código inválido. Debe ser como SC-7K4P2Q. Reintentá el escaneo o escribilo a mano.",
+  order_not_found: "No existe ningún pedido con ese código. Revisá que esté bien escrito.",
+  order_already_redeemed: "Este pedido ya fue entregado. No se puede cobrar ni entregar de nuevo.",
+  order_cancelled: "Este pedido fue cancelado por el estudiante.",
+  order_expired: "Este pedido está vencido (era válido solo hasta el fin del día en que se hizo).",
+  order_not_identified: "Primero hay que escanear el pedido.",
   service_not_found: "La atención ya no está abierta.",
-  already_delivered: "La vianda ya fue registrada como entregada.",
-  operation_not_found: "No se encontró la operación.",
   db_error: "Error de base de datos. Reintentá en unos segundos.",
 };
 
@@ -72,15 +71,13 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
-export const startService = (operator_id: string, payment_method: PaymentMethod) =>
-  call<string>("start_service", { operator_id, payment_method });
-export const identifyStudent = (service_id: string, raw_input: string, method: "scan" | "manual") =>
-  call<Identification>("identify_student", { service_id, raw_input, method });
-export const confirmPayment = (service_id: string, allow_repeat: boolean) =>
-  call<Operation>("confirm_payment", { service_id, allow_repeat });
+export const startService = (operator_id: string) => call<string>("start_service", { operator_id });
+export const identifyOrder = (service_id: string, raw_input: string, method: "scan" | "manual") =>
+  call<Identified>("identify_order", { service_id, raw_input, method });
+export const confirmService = (service_id: string) => call<Redeemed>("confirm_service", { service_id });
 export const cancelService = (service_id: string, reason: string) => call<void>("cancel_service", { service_id, reason });
-export const registerDelivery = (operation_id: string) => call<void>("register_delivery", { operation_id });
 export const recentOperations = (limit: number) => call<RecentOperation[]>("recent_operations", { limit });
+export const openOrdersToday = () => call<OpenOrder[]>("open_orders_today");
 export const metricsSummary = (data_source: string | null) => call<MetricsSummary>("metrics_summary", { data_source });
 
 const money = new Intl.NumberFormat("es-AR", { style: "currency", currency: "ARS" });
