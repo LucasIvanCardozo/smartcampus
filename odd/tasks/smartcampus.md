@@ -87,7 +87,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
 | T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs a4c63c3 |
-| T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | — |
+| T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | 4631cf9 (done: 18 tests, clippy OK, pnpm build OK, app starts; A 2.5 s, B 36.8 s; UI not clicked) |
 
 ## Log
 
