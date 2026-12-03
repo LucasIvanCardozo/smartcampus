@@ -50,6 +50,9 @@ S8 design (binding):
 
 S9 — Wallet auto-redeem (amends S8). User text (verbatim): "quiero quitar un paso del flujo al escanear un pago con billetera (no con efectivo), quiero que al escanear el codigo de barra directamente, no deba el cajero poner confirmar, sino que directamente se cobre una vez escaneado correctamente." → wallet orders are redeemed right after a valid scan; cash orders keep "Confirmar".
 
+S10 — Always-on scanner, no "Iniciar atención" (amends S8/S9). User text (verbatim): "en teoria el scaner del codigo de abrras esta siempre activado, por ende el boton de iniciar atencion no es necesario. - Cuando un alumno pase su codigo de barras valido por el scaner le debe salir al cajero el pedido con el nombre del cliente y la confirmacion de la entrega del pedido (no debe haber boton de absolutamente nada, solo debe saslir como aviso la confirmacion del pedido si tuvo exito), de esta manera el cajero realmente en el proceso no debe tocar nunca un boton. Obviamente aqui como simulamos si va a haber el boton de simular pedido de tal, como ya existe, nada mas que ahora este boton simularia al alumno como si pasara su codigo por el scaner"
+Decisions (L11): cash orders keep a confirmation ("COBRAR $ X" → Enter or button, plus cancel); the attention starts at the FIRST scan attempt (valid or not) — `identification_started` is emitted then; it ends when the order is redeemed; if 60 s pass since the last attempt without a valid scan the service is closed with `service_cancelled(identification_failed)`.
+
 ## Design (shared contract — workers must follow it)
 
 Layout: `docker-compose.yml`, `db/init/*.sql` (schema + seed, run by the postgres image), `api/` (Rust axum), `cashier/` (Tauri: `src/` React, `src-tauri/` Rust), `student_app/` (Flutter), `docs/`.
@@ -84,6 +87,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
 | T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs a4c63c3 |
+| T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | — |
 
 ## Log
 
@@ -97,3 +101,5 @@ L6 — User change request (verbatim in S8): "Me gusto mucho, pero hay un par de
 L7 — User decisions: payment_method "pending" at start, real one at scan; fallback = typing the short order code; order valid for the day, student may cancel (refund if wallet); one meal per order. DB recreation authorized ("Sí, recreala").
 L8 — T12 verifier: order redeem/cancel/refund/auth PASS; weak cancel-race test complemented with deterministic lock-interleaving test.
 L9 — User: "perfectoi, igual quiero quitar un paso del flujo al escanear un pago con billetera ..." (S9).
+L10 — User: "Bien, solo una cosa mas que quiero modificar con respecto al flujo de atencion: ..." (S10).
+L11 — User decisions: "Mantener una confirmación solo para efectivo"; "Primer intento de escaneo (Recomendado)".
