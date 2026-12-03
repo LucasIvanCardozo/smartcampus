@@ -63,12 +63,12 @@ void main() {
       expect((await api.wallet()).balanceCents, 1);
       expect((await api.mealPrice()).mealPriceCents, 2);
       expect(await api.movements(), isEmpty);
-      expect(await api.purchases(), isEmpty);
+      expect(await api.orders(), isEmpty);
       expect(seen.map((r) => r.url.path), [
         '/wallet',
         '/meal-price',
         '/wallet/movements',
-        '/purchases',
+        '/orders',
       ]);
       expect(
         seen.every((r) => r.headers['authorization'] == 'Bearer tok'),
@@ -98,7 +98,7 @@ void main() {
                 'amount_cents': 500,
                 'balance_after_cents': 700,
                 'created_at': '2026-05-04T16:00:00Z',
-                'operation_id': null,
+                'order_id': null,
               },
             }, 200);
           default:
@@ -113,6 +113,69 @@ void main() {
       await api.logout();
       expect(seen[2].method, 'POST');
       expect(seen[2].url.path, '/auth/logout');
+    });
+  });
+
+  group('orders', () {
+    Map<String, Object?> orderJson(String status) => {
+      'id': 'o-1',
+      'code': 'SC-7K4P2Q',
+      'payment_method': 'cash',
+      'amount_cents': 450000,
+      'currency': 'ARS',
+      'status': status,
+      'created_at': '2026-05-04T15:31:00Z',
+      'valid_until': '2999-01-01T02:59:59Z',
+      'redeemed_at': null,
+      'cancelled_at': null,
+    };
+
+    test('createOrder posts the payment method and parses the 201', () async {
+      late http.Request seen;
+      final api = clientFor((r) async {
+        seen = r;
+        return jsonResponse(orderJson('pending_cash'), 201);
+      }, token: 'tok');
+      final o = await api.createOrder('cash');
+      expect(seen.method, 'POST');
+      expect(seen.url.path, '/orders');
+      expect(jsonDecode(seen.body), {'payment_method': 'cash'});
+      expect(o.code, 'SC-7K4P2Q');
+      expect(o.status, 'pending_cash');
+    });
+
+    test(
+      'createOrder maps 409 insufficient_balance with its message',
+      () async {
+        final api = clientFor(
+          (r) async => jsonResponse({
+            'error': 'insufficient_balance',
+            'message': 'Saldo insuficiente.',
+          }, 409),
+          token: 'tok',
+        );
+        expect(
+          () => api.createOrder('wallet'),
+          throwsA(
+            isA<ApiException>()
+                .having((e) => e.code, 'code', 'insufficient_balance')
+                .having((e) => e.message, 'message', 'Saldo insuficiente.')
+                .having((e) => e.statusCode, 'status', 409),
+          ),
+        );
+      },
+    );
+
+    test('cancelOrder posts to /orders/{id}/cancel', () async {
+      late http.Request seen;
+      final api = clientFor((r) async {
+        seen = r;
+        return jsonResponse(orderJson('cancelled'), 200);
+      }, token: 'tok');
+      final o = await api.cancelOrder('o-1');
+      expect(seen.method, 'POST');
+      expect(seen.url.path, '/orders/o-1/cancel');
+      expect(o.status, 'cancelled');
     });
   });
 

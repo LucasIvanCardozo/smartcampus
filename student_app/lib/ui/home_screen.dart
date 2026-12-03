@@ -6,14 +6,17 @@ import '../format.dart';
 import 'credential_screen.dart';
 import 'help_screen.dart';
 import 'movements_screen.dart';
-import 'purchases_screen.dart';
+import 'new_order_screen.dart';
+import 'order_detail_screen.dart';
+import 'orders_screen.dart';
 import 'topup_screen.dart';
 import 'widgets.dart';
 
 class _HomeData {
-  const _HomeData(this.balanceCents, this.mealPriceCents);
+  const _HomeData(this.balanceCents, this.mealPriceCents, this.openOrders);
   final int balanceCents;
   final int mealPriceCents;
+  final List<Order> openOrders;
 }
 
 class HomeScreen extends StatefulWidget {
@@ -31,15 +34,40 @@ class _HomeScreenState extends State<HomeScreen> {
   StudentRepository get _repo => widget.repository;
 
   Future<_HomeData> _load() async {
-    final (Wallet wallet, MealPrice price) = await (
+    final (Wallet wallet, MealPrice price, List<Order> orders) = await (
       _repo.wallet(),
       _repo.mealPrice(),
+      _repo.orders(),
     ).wait;
-    return _HomeData(wallet.balanceCents, price.mealPriceCents);
+    return _HomeData(
+      wallet.balanceCents,
+      price.mealPriceCents,
+      orders.where((o) => o.isOpen).toList(),
+    );
   }
 
-  void _open(Widget screen) =>
-      Navigator.push(context, MaterialPageRoute<void>(builder: (_) => screen));
+  /// Pushes [screen]; the home data is reloaded when it comes back.
+  Future<T?> _open<T>(Widget screen) async {
+    final result = await Navigator.push<T>(
+      context,
+      MaterialPageRoute<T>(builder: (_) => screen),
+    );
+    _viewKey.currentState?.reload();
+    return result;
+  }
+
+  Future<void> _makeOrder(_HomeData data) async {
+    final order = await _open<Order>(
+      NewOrderScreen(
+        repository: _repo,
+        balanceCents: data.balanceCents,
+        mealPriceCents: data.mealPriceCents,
+      ),
+    );
+    if (order != null && mounted) {
+      await _open<void>(OrderDetailScreen(repository: _repo, order: order));
+    }
+  }
 
   Future<void> _openTopUp(int balanceCents) async {
     await Navigator.push(
@@ -78,10 +106,27 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(height: 12),
           _BalanceCard(data: data),
           const SizedBox(height: 16),
+          if (data.openOrders.isNotEmpty)
+            _OpenOrdersCard(
+              orders: data.openOrders,
+              onTap: () => _open<void>(
+                data.openOrders.length == 1
+                    ? OrderDetailScreen(
+                        repository: _repo,
+                        order: data.openOrders.first,
+                      )
+                    : OrdersScreen(repository: _repo),
+              ),
+            ),
+          _NavTile(
+            icon: Icons.restaurant,
+            label: 'Hacer pedido',
+            onTap: () => _makeOrder(data),
+          ),
           _NavTile(
             icon: Icons.badge_outlined,
             label: 'Credencial digital',
-            onTap: () => _open(CredentialScreen(student: _repo.student!)),
+            onTap: () => _open<void>(CredentialScreen(student: _repo.student!)),
           ),
           _NavTile(
             icon: Icons.add_card,
@@ -91,17 +136,17 @@ class _HomeScreenState extends State<HomeScreen> {
           _NavTile(
             icon: Icons.swap_vert,
             label: 'Movimientos',
-            onTap: () => _open(MovementsScreen(repository: _repo)),
+            onTap: () => _open<void>(MovementsScreen(repository: _repo)),
           ),
           _NavTile(
             icon: Icons.receipt_long,
-            label: 'Mis compras',
-            onTap: () => _open(PurchasesScreen(repository: _repo)),
+            label: 'Mis pedidos',
+            onTap: () => _open<void>(OrdersScreen(repository: _repo)),
           ),
           _NavTile(
             icon: Icons.help_outline,
             label: 'Ayuda',
-            onTap: () => _open(const HelpScreen()),
+            onTap: () => _open<void>(const HelpScreen()),
           ),
           _NavTile(icon: Icons.logout, label: 'Cerrar sesión', onTap: _logout),
         ],
@@ -167,6 +212,32 @@ class _BalanceCard extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _OpenOrdersCard extends StatelessWidget {
+  const _OpenOrdersCard({required this.orders, required this.onTap});
+
+  final List<Order> orders;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = orders.length;
+    return Card(
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      child: ListTile(
+        leading: const Icon(Icons.qr_code_2),
+        title: Text(
+          n == 1
+              ? 'Tenés 1 pedido listo para retirar'
+              : 'Tenés $n pedidos listos para retirar',
+        ),
+        subtitle: const Text('Tocá para ver el código de barras'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: onTap,
       ),
     );
   }

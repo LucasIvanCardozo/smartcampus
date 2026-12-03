@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -181,7 +183,7 @@ void main() {
             'amount_cents': -450000,
             'balance_after_cents': 1550000,
             'created_at': '2026-05-04T15:30:00Z',
-            'operation_id': 'op',
+            'order_id': 'op',
           },
           {
             'id': 'm2',
@@ -189,7 +191,7 @@ void main() {
             'amount_cents': 500000,
             'balance_after_cents': 2000000,
             'created_at': '2026-05-03T10:00:00Z',
-            'operation_id': null,
+            'order_id': null,
           },
         ];
       await pumpApp(t, server, storedToken: 'tok-1');
@@ -212,48 +214,256 @@ void main() {
     });
   });
 
-  group('purchases', () {
-    testWidgets('lists date, amount, method, status and delivery', (t) async {
+  group('orders list', () {
+    Map<String, Object?> order(
+      String id,
+      String status,
+      String method, {
+      String created = '2026-05-04T15:31:00Z',
+      String validUntil = '2999-01-01T02:59:59Z',
+    }) => {
+      'id': id,
+      'code': 'SC-$id',
+      'payment_method': method,
+      'amount_cents': 450000,
+      'currency': 'ARS',
+      'status': status,
+      'created_at': created,
+      'valid_until': validUntil,
+      'redeemed_at': null,
+      'cancelled_at': null,
+    };
+
+    testWidgets('lists date, amount, method and Spanish status labels', (
+      t,
+    ) async {
       final server = FakeServer()
-        ..purchases = [
-          {
-            'id': 'p1',
-            'created_at': '2026-05-04T15:31:00Z',
-            'amount_cents': 450000,
-            'payment_method': 'wallet',
-            'status': 'completed',
-            'meal_delivered_at': '2026-05-04T15:32:00Z',
-          },
-          {
-            'id': 'p2',
-            'created_at': '2026-05-03T12:00:00Z',
-            'amount_cents': 450000,
-            'payment_method': 'cash',
-            'status': 'completed',
-            'meal_delivered_at': null,
-          },
+        ..orders = [
+          order('A1', 'paid', 'wallet'),
+          order('A2', 'pending_cash', 'cash', created: '2026-05-03T12:00:00Z'),
+          order('A3', 'redeemed', 'wallet', created: '2026-05-02T12:00:00Z'),
+          order('A4', 'cancelled', 'cash', created: '2026-05-01T12:00:00Z'),
+          order(
+            'A5',
+            'expired',
+            'cash',
+            created: '2026-04-30T12:00:00Z',
+            validUntil: '2026-05-01T02:59:59Z',
+          ),
         ];
       await pumpApp(t, server, storedToken: 'tok-1');
-      await tapText(t, 'Mis compras');
-      expect(find.text(r'$ 4.500,00'), findsNWidgets(2));
-      expect(find.textContaining('Billetera'), findsOneWidget);
-      expect(find.textContaining('Efectivo'), findsOneWidget);
-      expect(find.textContaining('Completada'), findsNWidgets(2));
-      expect(find.text('Entregada'), findsOneWidget);
-      expect(find.text('Pendiente de entrega'), findsOneWidget);
+      await tapText(t, 'Mis pedidos');
+      expect(find.text(r'$ 4.500,00'), findsNWidgets(5));
+      expect(find.textContaining('Billetera'), findsNWidgets(2));
+      expect(find.textContaining('Efectivo'), findsNWidgets(3));
+      expect(find.text('Pagado – listo para retirar'), findsOneWidget);
+      expect(find.text('Pendiente de pago en caja'), findsOneWidget);
+      expect(find.text('Retirado'), findsOneWidget);
+      expect(find.text('Cancelado'), findsOneWidget);
+      expect(find.text('Vencido'), findsOneWidget);
       expect(
         find.textContaining(formatDateTime(DateTime.utc(2026, 5, 4, 15, 31))),
         findsOneWidget,
       );
     });
+
+    testWidgets('empty state', (t) async {
+      await pumpApp(t, FakeServer(), storedToken: 'tok-1');
+      await tapText(t, 'Mis pedidos');
+      expect(find.text('Todavía no hiciste pedidos'), findsOneWidget);
+    });
+
+    testWidgets('only open orders open the detail with barcode', (t) async {
+      final server = FakeServer()
+        ..orders = [
+          order('A1', 'paid', 'wallet'),
+          order('A3', 'redeemed', 'wallet', created: '2026-05-02T12:00:00Z'),
+        ];
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Mis pedidos');
+      await t.tap(find.text('Retirado'));
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('order-barcode')), findsNothing);
+      await t.tap(find.text('Pagado – listo para retirar'));
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('order-barcode')), findsOneWidget);
+      expect(find.text('SC-A1'), findsOneWidget);
+    });
+
+    testWidgets('cancel flow: confirm explains refund, list shows Cancelado', (
+      t,
+    ) async {
+      final server = FakeServer()
+        ..balanceCents = 1000000
+        ..orders = [order('A1', 'paid', 'wallet')];
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Mis pedidos');
+      await t.tap(find.text('Pagado – listo para retirar'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Cancelar pedido'));
+      await t.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.textContaining('reembols'), findsOneWidget);
+      // Declining keeps the order.
+      await tapText(t, 'Volver');
+      expect(server.calls, isNot(contains('POST /orders/A1/cancel')));
+      await t.tap(find.text('Cancelar pedido'));
+      await t.pumpAndSettle();
+      await t.tap(find.widgetWithText(FilledButton, 'Cancelar pedido'));
+      await t.pumpAndSettle();
+
+      expect(server.calls, contains('POST /orders/A1/cancel'));
+      expect(server.balanceCents, 1450000);
+      // Back on the list, which now shows the order as cancelled.
+      expect(find.byKey(const Key('order-barcode')), findsNothing);
+      expect(find.text('Cancelado'), findsOneWidget);
+      expect(find.text('Pagado – listo para retirar'), findsNothing);
+    });
+  });
+
+  group('make order', () {
+    testWidgets('wallet order → barcode screen with the code', (t) async {
+      final server = FakeServer()
+        ..balanceCents = 1000000
+        ..mealPriceCents = 450000;
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Hacer pedido');
+      expect(find.text(r'$ 4.500,00'), findsWidgets); // meal price
+      expect(find.textContaining(r'$ 10.000,00'), findsWidgets); // balance
+      await t.tap(find.byKey(const Key('pay-wallet')));
+      await t.pump();
+      await t.tap(find.byKey(const Key('order-button')));
+      await t.pumpAndSettle();
+      // Confirmation first: nothing created yet.
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(server.calls, isNot(contains('POST /orders')));
+      await t.tap(find.widgetWithText(FilledButton, 'Confirmar pedido'));
+      await t.pumpAndSettle();
+
+      expect(server.calls.where((c) => c == 'POST /orders'), hasLength(1));
+      expect(server.balanceCents, 550000);
+      expect(find.byKey(const Key('order-barcode')), findsOneWidget);
+      expect(find.text('SC-7K4P2Q'), findsOneWidget);
+      expect(find.text('Mostrá este código en caja'), findsOneWidget);
+      expect(find.textContaining('Pagás en efectivo'), findsNothing);
+      expect(find.text('Pagado – listo para retirar'), findsOneWidget);
+    });
+
+    testWidgets('cash order shows pending state and amount to pay', (t) async {
+      final server = FakeServer()..balanceCents = 0;
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Hacer pedido');
+      await t.tap(find.byKey(const Key('pay-cash')));
+      await t.pump();
+      await t.tap(find.byKey(const Key('order-button')));
+      await t.pumpAndSettle();
+      await t.tap(find.widgetWithText(FilledButton, 'Confirmar pedido'));
+      await t.pumpAndSettle();
+
+      expect(find.byKey(const Key('order-barcode')), findsOneWidget);
+      expect(find.text('Pendiente de pago en caja'), findsOneWidget);
+      expect(
+        find.text(r'Pagás en efectivo al retirar: $ 4.500,00'),
+        findsOneWidget,
+      );
+      expect(server.balanceCents, 0);
+    });
+
+    testWidgets('wallet is disabled and explained when balance is short', (
+      t,
+    ) async {
+      final server = FakeServer()..balanceCents = 100000;
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Hacer pedido');
+      expect(find.textContaining('Saldo insuficiente'), findsWidgets);
+      await t.tap(find.byKey(const Key('pay-wallet')));
+      await t.pump();
+      // Nothing selected, so ordering needs the cash option.
+      await t.tap(find.byKey(const Key('order-button')));
+      await t.pump();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(server.calls, isNot(contains('POST /orders')));
+    });
+
+    testWidgets('409 insufficient_balance shows the API message', (t) async {
+      // The app thinks the balance is enough, the server disagrees.
+      final server = FakeServer()..balanceCents = 1000000;
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Hacer pedido');
+      server.balanceCents = 100;
+      await t.tap(find.byKey(const Key('pay-wallet')));
+      await t.pump();
+      await t.tap(find.byKey(const Key('order-button')));
+      await t.pumpAndSettle();
+      await t.tap(find.widgetWithText(FilledButton, 'Confirmar pedido'));
+      await t.pumpAndSettle();
+
+      expect(
+        find.text('Saldo insuficiente para pagar el pedido.'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('order-barcode')), findsNothing);
+      expect(server.orders, isEmpty);
+    });
+
+    testWidgets('button is disabled while the request is in flight', (t) async {
+      final server = FakeServer()..orderGate = Completer<void>();
+      await pumpApp(t, server, storedToken: 'tok-1');
+      await tapText(t, 'Hacer pedido');
+      await t.tap(find.byKey(const Key('pay-cash')));
+      await t.pump();
+      await t.tap(find.byKey(const Key('order-button')));
+      await t.pumpAndSettle();
+      await t.tap(find.widgetWithText(FilledButton, 'Confirmar pedido'));
+      await t.pump();
+      expect(
+        t.widget<FilledButton>(find.byKey(const Key('order-button'))).onPressed,
+        isNull,
+      );
+      await t.tap(find.byKey(const Key('order-button')), warnIfMissed: false);
+      await t.pump();
+      server.orderGate!.complete();
+      await t.pumpAndSettle();
+      expect(server.calls.where((c) => c == 'POST /orders'), hasLength(1));
+      expect(server.orders, hasLength(1));
+    });
+  });
+
+  group('home open orders', () {
+    testWidgets('surfaces open orders', (t) async {
+      final server = FakeServer()
+        ..orders = [
+          {
+            'id': 'A1',
+            'code': 'SC-A1',
+            'payment_method': 'wallet',
+            'amount_cents': 450000,
+            'currency': 'ARS',
+            'status': 'paid',
+            'created_at': '2026-05-04T15:31:00Z',
+            'valid_until': '2999-01-01T02:59:59Z',
+            'redeemed_at': null,
+            'cancelled_at': null,
+          },
+        ];
+      await pumpApp(t, server, storedToken: 'tok-1');
+      expect(find.text('Tenés 1 pedido listo para retirar'), findsOneWidget);
+    });
+
+    testWidgets('shows nothing when there are no open orders', (t) async {
+      await pumpApp(t, FakeServer(), storedToken: 'tok-1');
+      expect(find.textContaining('Tenés'), findsNothing);
+    });
   });
 
   group('help', () {
-    testWidgets('static FAQ covers counter, insufficient balance, simulation', (
+    testWidgets('static FAQ covers order flow, cancel, insufficient balance', (
       t,
     ) async {
       await pumpApp(t, FakeServer(), storedToken: 'tok-1');
       await tapText(t, 'Ayuda');
+      expect(find.textContaining('código de barras'), findsWidgets);
+      expect(find.textContaining('reembols'), findsWidgets);
       expect(find.textContaining('caja'), findsWidgets);
       expect(find.textContaining('saldo insuficiente'), findsWidgets);
       expect(find.textContaining('simulad'), findsWidgets);
@@ -292,9 +502,9 @@ void main() {
       final server = FakeServer();
       await pumpApp(t, server, storedToken: 'tok-1');
       server.tokenExpired = true;
-      await tapText(t, 'Mis compras');
+      await tapText(t, 'Mis pedidos');
       expect(find.byKey(const Key('login-button')), findsOneWidget);
-      expect(find.text('Mis compras'), findsNothing);
+      expect(find.text('Mis pedidos'), findsNothing);
     });
   });
 }

@@ -38,7 +38,12 @@ void main() {
     expect(movementKindLabel('other'), 'other');
     expect(paymentMethodLabel('wallet'), 'Billetera');
     expect(paymentMethodLabel('cash'), 'Efectivo');
-    expect(purchaseStatusLabel('completed'), 'Completada');
-    expect(purchaseStatusLabel('weird'), 'weird');
+    expect(movementKindLabel('refund'), 'Reembolso de pedido');
+    expect(orderStatusLabel('paid'), 'Pagado – listo para retirar');
+    expect(orderStatusLabel('pending_cash'), 'Pendiente de pago en caja');
+    expect(orderStatusLabel('redeemed'), 'Retirado');
+    expect(orderStatusLabel('cancelled'), 'Cancelado');
+    expect(orderStatusLabel('expired'), 'Vencido');
+    expect(orderStatusLabel('weird'), 'weird');
   });
 }

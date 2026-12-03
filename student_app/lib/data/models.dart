@@ -84,7 +84,7 @@ class Movement {
     required this.amountCents,
     required this.balanceAfterCents,
     required this.createdAt,
-    this.operationId,
+    this.orderId,
   });
 
   factory Movement.fromJson(Map<String, dynamic> json) => Movement(
@@ -93,50 +93,76 @@ class Movement {
     amountCents: _field(json, 'amount_cents'),
     balanceAfterCents: _field(json, 'balance_after_cents'),
     createdAt: _date(json, 'created_at'),
-    operationId: json['operation_id'] as String?,
+    orderId: json['order_id'] as String?,
   );
 
   final String id;
 
-  /// `topup_simulated` or `purchase`.
+  /// `topup_simulated`, `purchase` or `refund`.
   final String kind;
 
   /// Positive = credit, negative = debit.
   final int amountCents;
   final int balanceAfterCents;
   final DateTime createdAt;
-  final String? operationId;
+  final String? orderId;
 }
 
-class Purchase {
-  const Purchase({
+class Order {
+  const Order({
     required this.id,
-    required this.createdAt,
-    required this.amountCents,
+    required this.code,
     required this.paymentMethod,
+    required this.amountCents,
+    required this.currency,
     required this.status,
-    this.mealDeliveredAt,
+    required this.createdAt,
+    required this.validUntil,
+    this.redeemedAt,
+    this.cancelledAt,
   });
 
-  factory Purchase.fromJson(Map<String, dynamic> json) => Purchase(
+  factory Order.fromJson(Map<String, dynamic> json) => Order(
     id: _field(json, 'id'),
-    createdAt: _date(json, 'created_at'),
-    amountCents: _field(json, 'amount_cents'),
+    code: _field(json, 'code'),
     paymentMethod: _field(json, 'payment_method'),
+    amountCents: _field(json, 'amount_cents'),
+    currency: _field(json, 'currency'),
     status: _field(json, 'status'),
-    mealDeliveredAt: _optionalDate(json, 'meal_delivered_at'),
+    createdAt: _date(json, 'created_at'),
+    validUntil: _date(json, 'valid_until'),
+    redeemedAt: _optionalDate(json, 'redeemed_at'),
+    cancelledAt: _optionalDate(json, 'cancelled_at'),
   );
 
   final String id;
-  final DateTime createdAt;
-  final int amountCents;
+
+  /// Short human-readable code (`SC-7K4P2Q`); the barcode encodes exactly this.
+  final String code;
 
   /// `cash` or `wallet`.
   final String paymentMethod;
-  final String status;
-  final DateTime? mealDeliveredAt;
+  final int amountCents;
+  final String currency;
 
-  bool get delivered => mealDeliveredAt != null;
+  /// As reported by the API: `paid`, `pending_cash`, `redeemed`, `cancelled`
+  /// or `expired` (an open order past its validity).
+  final String status;
+  final DateTime createdAt;
+  final DateTime validUntil;
+  final DateTime? redeemedAt;
+  final DateTime? cancelledAt;
+
+  /// [status], but an open order whose validity elapsed since it was loaded
+  /// also counts as `expired`.
+  String get displayStatus =>
+      (status == 'paid' || status == 'pending_cash') &&
+          !validUntil.isAfter(DateTime.now())
+      ? 'expired'
+      : status;
+
+  /// Can still be shown at the counter (and cancelled).
+  bool get isOpen => displayStatus == 'paid' || displayStatus == 'pending_cash';
 }
 
 class TopUpResult {

@@ -92,12 +92,27 @@ class ApiClient {
         ];
       });
 
-  Future<List<Purchase>> purchases() => _call('GET', '/purchases', (json) {
+  Future<List<Order>> orders() => _call('GET', '/orders', (json) {
     return [
-      for (final p in json as List<dynamic>)
-        Purchase.fromJson(p as Map<String, dynamic>),
+      for (final o in json as List<dynamic>)
+        Order.fromJson(o as Map<String, dynamic>),
     ];
   });
+
+  /// [paymentMethod] is `wallet` or `cash`. A wallet order with too little
+  /// balance fails with code `insufficient_balance` (HTTP 409).
+  Future<Order> createOrder(String paymentMethod) => _call(
+    'POST',
+    '/orders',
+    (json) => Order.fromJson(json as Map<String, dynamic>),
+    body: {'payment_method': paymentMethod},
+  );
+
+  Future<Order> cancelOrder(String id) => _call(
+    'POST',
+    '/orders/$id/cancel',
+    (json) => Order.fromJson(json as Map<String, dynamic>),
+  );
 
   /// [_send] plus parsing; an unexpected payload shape becomes [ApiException].
   Future<T> _call<T>(

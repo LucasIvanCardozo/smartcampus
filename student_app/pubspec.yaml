@@ -43,6 +43,8 @@ dependencies:
   qr_flutter: ^4.1.0
   # ARS money (es_AR) and date formatting.
   intl: ^0.20.3
+  # Draws the Code128 barcode of an order code (the counter scans it); no QR needed.
+  barcode_widget: ^2.0.4
 
 dev_dependencies:
   flutter_test:

@@ -14,6 +14,9 @@ pub enum ApiError {
     Unauthorized,
     InvalidAmount,
     InvalidRequest,
+    InsufficientBalance,
+    OrderNotFound,
+    OrderNotCancellable,
     Internal,
 }
 
@@ -44,6 +47,21 @@ impl IntoResponse for ApiError {
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "La solicitud es inválida.",
+            ),
+            ApiError::InsufficientBalance => (
+                StatusCode::CONFLICT,
+                "insufficient_balance",
+                "Saldo insuficiente para pagar el pedido con la billetera. Cargá saldo o elegí pagar en efectivo.",
+            ),
+            ApiError::OrderNotFound => (
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                "No encontramos ese pedido.",
+            ),
+            ApiError::OrderNotCancellable => (
+                StatusCode::CONFLICT,
+                "order_not_cancellable",
+                "Este pedido ya fue retirado o cancelado y no se puede cancelar.",
             ),
             ApiError::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

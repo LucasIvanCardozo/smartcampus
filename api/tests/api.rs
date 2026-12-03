@@ -117,23 +117,50 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn add_operation(&self, amount: i64) -> Uuid {
+    /// Inserts an order directly (as the cashier would leave it) and returns its id.
+    async fn insert_order(&self, status: &str, method: &str, amount: i64) -> Uuid {
+        let code = format!("TS-{}", &Uuid::new_v4().simple().to_string()[..6]);
         sqlx::query_scalar(
-            "INSERT INTO operations (service_id, student_id, operator_id, payment_method, amount_cents, data_source)
-             VALUES ($1, $2, 'test', 'cash', $3, 'simulator') RETURNING id",
+            "INSERT INTO orders (code, student_id, payment_method, amount_cents, status, valid_until)
+             VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour') RETURNING id",
         )
-        .bind(Uuid::new_v4())
+        .bind(code)
         .bind(self.id)
+        .bind(method)
         .bind(amount)
+        .bind(status)
         .fetch_one(&self.pool)
         .await
         .unwrap()
     }
 
+    async fn order_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM orders WHERE student_id = $1")
+            .bind(self.id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn order(&self, method: &str, token: &str) -> (StatusCode, Value) {
+        self.call(
+            "POST",
+            "/orders",
+            Some(token),
+            Some(json!({"payment_method": method})),
+        )
+        .await
+    }
+
+    async fn cancel(&self, id: &str, token: &str) -> (StatusCode, Value) {
+        self.call("POST", &format!("/orders/{id}/cancel"), Some(token), None)
+            .await
+    }
+
     async fn cleanup(self) {
         for q in [
             "DELETE FROM wallet_movements WHERE student_id = $1",
-            "DELETE FROM operations WHERE student_id = $1",
+            "DELETE FROM orders WHERE student_id = $1",
             "DELETE FROM sessions WHERE student_id = $1",
             "DELETE FROM wallets WHERE student_id = $1",
             "DELETE FROM students WHERE id = $1",
@@ -236,7 +263,7 @@ async fn login_inactive_student_is_403() {
 #[tokio::test]
 async fn protected_routes_reject_missing_or_bad_token() {
     let f = setup(true, 0).await;
-    for uri in ["/me", "/wallet", "/wallet/movements", "/purchases"] {
+    for uri in ["/me", "/wallet", "/wallet/movements", "/orders"] {
         let (s, b) = f.call("GET", uri, None, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
         assert_eq!(b["error"], "unauthorized");
@@ -324,7 +351,8 @@ async fn topup_valid_increases_balance_and_creates_movement() {
     assert_eq!(b["movement"]["kind"], "topup_simulated");
     assert_eq!(b["movement"]["amount_cents"], 250_000);
     assert_eq!(b["movement"]["balance_after_cents"], 251_000);
-    assert!(b["movement"]["operation_id"].is_null());
+    assert!(b["movement"]["order_id"].is_null());
+    assert!(b["movement"].get("operation_id").is_none());
     assert_eq!(f.balance().await, 251_000);
     assert_eq!(f.movement_count().await, 1);
     let (_, w) = f.call("GET", "/wallet", Some(&token), None).await;
@@ -404,7 +432,7 @@ async fn movements_newest_first_and_only_own() {
         "amount_cents",
         "balance_after_cents",
         "created_at",
-        "operation_id",
+        "order_id",
     ] {
         assert!(m.get(k).is_some(), "missing {k}");
     }
@@ -412,34 +440,6 @@ async fn movements_newest_first_and_only_own() {
         m["created_at"].as_str().unwrap().ends_with('Z')
             || m["created_at"].as_str().unwrap().contains("+00:00")
     );
-    f.cleanup().await;
-    other.cleanup().await;
-}
-
-#[tokio::test]
-async fn purchases_newest_first_and_only_own() {
-    let f = setup(true, 0).await;
-    let other = setup(true, 0).await;
-    let token = f.login().await;
-    let first = f.add_operation(450_000).await;
-    let second = f.add_operation(460_000).await;
-    sqlx::query("UPDATE operations SET created_at = now() - interval '1 day' WHERE id = $1")
-        .bind(first)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    other.add_operation(111).await;
-    let (s, b) = f.call("GET", "/purchases", Some(&token), None).await;
-    assert_eq!(s, StatusCode::OK);
-    let arr = b.as_array().unwrap();
-    assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["id"], second.to_string());
-    assert_eq!(arr[1]["id"], first.to_string());
-    assert_eq!(arr[0]["amount_cents"], 460_000);
-    assert_eq!(arr[0]["payment_method"], "cash");
-    assert_eq!(arr[0]["status"], "completed");
-    assert!(arr[0].get("created_at").is_some());
-    assert!(arr[0]["meal_delivered_at"].is_null());
     f.cleanup().await;
     other.cleanup().await;
 }
@@ -467,4 +467,403 @@ async fn malformed_body_is_400_json_error() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(b["error"], "invalid_request");
     f.cleanup().await;
+}
+
+const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+fn assert_valid_code(code: &str) {
+    assert_eq!(code.len(), 9, "{code}");
+    assert!(code.starts_with("SC-"), "{code}");
+    assert!(
+        code[3..].chars().all(|c| CODE_ALPHABET.contains(c)),
+        "{code}"
+    );
+}
+
+#[tokio::test]
+async fn wallet_order_debits_once_and_records_purchase() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let price: i64 = sqlx::query_scalar("SELECT meal_price_cents FROM settings WHERE id = 1")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let (s, b) = f.order("wallet", &token).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_valid_code(b["code"].as_str().unwrap());
+    assert_eq!(b["payment_method"], "wallet");
+    assert_eq!(b["status"], "paid");
+    assert_eq!(b["amount_cents"], price);
+    assert_eq!(b["currency"], "ARS");
+    assert!(b["redeemed_at"].is_null());
+    assert!(b["cancelled_at"].is_null());
+    for k in ["id", "created_at", "valid_until"] {
+        assert!(b[k].is_string(), "{k}");
+    }
+    assert_eq!(f.balance().await, 1_000_000 - price);
+    let (s, m) = f.call("GET", "/wallet/movements", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m.as_array().unwrap().len(), 1);
+    assert_eq!(m[0]["kind"], "purchase");
+    assert_eq!(m[0]["amount_cents"], -price);
+    assert_eq!(m[0]["balance_after_cents"], 1_000_000 - price);
+    assert_eq!(m[0]["order_id"], b["id"]);
+    // data_source and valid_until (end of the Argentina day, strictly in the future, < 24h+)
+    let (src, ok): (String, bool) = sqlx::query_as(
+        "SELECT data_source, valid_until = (date_trunc('day', created_at AT TIME ZONE 'America/Argentina/Buenos_Aires') + interval '1 day') AT TIME ZONE 'America/Argentina/Buenos_Aires'
+         FROM orders WHERE student_id = $1",
+    )
+    .bind(f.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(src, "student_app");
+    assert!(ok);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn wallet_order_with_insufficient_balance_is_409_and_writes_nothing() {
+    let f = setup(true, 100).await;
+    let token = f.login().await;
+    let (s, b) = f.order("wallet", &token).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"], "insufficient_balance");
+    assert!(b["message"].as_str().unwrap().contains("saldo"));
+    assert_eq!(f.balance().await, 100);
+    assert_eq!(f.order_count().await, 0);
+    assert_eq!(f.movement_count().await, 0);
+    f.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wallet_orders_only_afford_one() {
+    let price: i64 = {
+        let f = setup(true, 0).await;
+        let p = sqlx::query_scalar("SELECT meal_price_cents FROM settings WHERE id = 1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        f.cleanup().await;
+        p
+    };
+    let f = setup(true, price).await;
+    let token = f.login().await;
+    let results = futures_join(&f, &token).await;
+    let created = results
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    let conflicts = results
+        .iter()
+        .filter(|s| **s == StatusCode::CONFLICT)
+        .count();
+    assert_eq!((created, conflicts), (1, 4), "{results:?}");
+    assert_eq!(f.balance().await, 0);
+    assert_eq!(f.order_count().await, 1);
+    assert_eq!(f.movement_count().await, 1);
+    f.cleanup().await;
+}
+
+async fn futures_join(f: &Fixture, token: &str) -> Vec<StatusCode> {
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let app = f.app.clone();
+        let token = token.to_string();
+        set.spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/orders")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"payment_method": "wallet"}).to_string()))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        });
+    }
+    let mut out = vec![];
+    while let Some(r) = set.join_next().await {
+        out.push(r.unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn cash_order_is_pending_cash_without_movement() {
+    let f = setup(true, 0).await;
+    let token = f.login().await;
+    let (s, b) = f.order("cash", &token).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_valid_code(b["code"].as_str().unwrap());
+    assert_eq!(b["payment_method"], "cash");
+    assert_eq!(b["status"], "pending_cash");
+    assert_eq!(f.balance().await, 0);
+    assert_eq!(f.movement_count().await, 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn order_with_invalid_method_is_400_and_writes_nothing() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    for body in [json!({"payment_method": "card"}), json!({})] {
+        let (s, b) = f.call("POST", "/orders", Some(&token), Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(b["error"], "invalid_request");
+    }
+    assert_eq!(f.order_count().await, 0);
+    assert_eq!(f.balance().await, 1_000_000);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn orders_list_newest_first_only_own_and_reports_expired() {
+    let f = setup(true, 0).await;
+    let other = setup(true, 0).await;
+    let token = f.login().await;
+    let first = f.insert_order("pending_cash", "cash", 450_000).await;
+    let second = f.insert_order("paid", "wallet", 460_000).await;
+    let third = f.insert_order("redeemed", "cash", 470_000).await;
+    sqlx::query("UPDATE orders SET created_at = now() - interval '2 days' WHERE id = $1")
+        .bind(first)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE orders SET created_at = now() - interval '1 day', valid_until = now() - interval '1 second' WHERE id = $1")
+        .bind(second)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // an expired but redeemed order stays redeemed
+    sqlx::query("UPDATE orders SET valid_until = now() - interval '1 second', redeemed_at = now() WHERE id = $1")
+        .bind(third)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    other.insert_order("paid", "wallet", 111).await;
+    let (s, b) = f.call("GET", "/orders", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let arr = b.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["id"], third.to_string());
+    assert_eq!(arr[1]["id"], second.to_string());
+    assert_eq!(arr[2]["id"], first.to_string());
+    assert_eq!(arr[0]["status"], "redeemed");
+    assert!(arr[0]["redeemed_at"].is_string());
+    assert_eq!(arr[1]["status"], "expired");
+    assert_eq!(arr[2]["status"], "pending_cash");
+    assert_eq!(arr[2]["payment_method"], "cash");
+    assert_eq!(arr[2]["amount_cents"], 450_000);
+    for k in [
+        "id",
+        "code",
+        "payment_method",
+        "amount_cents",
+        "currency",
+        "status",
+        "created_at",
+        "valid_until",
+        "redeemed_at",
+        "cancelled_at",
+    ] {
+        assert!(arr[2].get(k).is_some(), "missing {k}");
+    }
+    f.cleanup().await;
+    other.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_wallet_order_refunds_and_restores_balance() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (_, o) = f.order("wallet", &token).await;
+    let price = o["amount_cents"].as_i64().unwrap();
+    assert_eq!(f.balance().await, 1_000_000 - price);
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "cancelled");
+    assert_eq!(b["id"], o["id"]);
+    assert!(b["cancelled_at"].is_string());
+    assert_eq!(f.balance().await, 1_000_000);
+    let (_, m) = f.call("GET", "/wallet/movements", Some(&token), None).await;
+    let refund = m
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "refund")
+        .expect("refund movement");
+    assert_eq!(refund["amount_cents"], price);
+    assert_eq!(refund["balance_after_cents"], 1_000_000);
+    assert_eq!(refund["order_id"], o["id"]);
+    assert_eq!(f.movement_count().await, 2);
+    // cancelling twice: 409 and no second refund
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"], "order_not_cancellable");
+    assert_eq!(f.balance().await, 1_000_000);
+    assert_eq!(f.movement_count().await, 2);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_cash_order_has_no_movement() {
+    let f = setup(true, 500).await;
+    let token = f.login().await;
+    let (_, o) = f.order("cash", &token).await;
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "cancelled");
+    assert_eq!(f.balance().await, 500);
+    assert_eq!(f.movement_count().await, 0);
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"], "order_not_cancellable");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_expired_wallet_order_still_refunds() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (_, o) = f.order("wallet", &token).await;
+    sqlx::query(
+        "UPDATE orders SET valid_until = now() - interval '1 second' WHERE student_id = $1",
+    )
+    .bind(f.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (_, l) = f.call("GET", "/orders", Some(&token), None).await;
+    assert_eq!(l[0]["status"], "expired");
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "cancelled");
+    assert_eq!(f.balance().await, 1_000_000);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_redeemed_order_is_409_and_changes_nothing() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (_, o) = f.order("wallet", &token).await;
+    let balance = f.balance().await;
+    sqlx::query("UPDATE orders SET status = 'redeemed', redeemed_at = now() WHERE student_id = $1")
+        .bind(f.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (s, b) = f.cancel(o["id"].as_str().unwrap(), &token).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(b["error"], "order_not_cancellable");
+    assert!(b["message"].is_string());
+    assert_eq!(f.balance().await, balance);
+    assert_eq!(f.movement_count().await, 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_another_students_order_or_unknown_id_is_404() {
+    let f = setup(true, 1_000_000).await;
+    let other = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (_, o) = other.order("wallet", &other.login().await).await;
+    let id = o["id"].as_str().unwrap();
+    let (s, b) = f.cancel(id, &token).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"], "order_not_found");
+    let (s, b) = f.cancel(&Uuid::new_v4().to_string(), &token).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"], "order_not_found");
+    let (s, b) = f.cancel("not-a-uuid", &token).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"], "order_not_found");
+    // the other student's order is untouched
+    let st: String = sqlx::query_scalar("SELECT status FROM orders WHERE student_id = $1")
+        .bind(other.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(st, "paid");
+    f.cleanup().await;
+    other.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_requires_auth() {
+    let f = setup(true, 0).await;
+    let (s, b) = f
+        .call(
+            "POST",
+            &format!("/orders/{}/cancel", Uuid::new_v4()),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(b["error"], "unauthorized");
+    let (s, _) = f
+        .call(
+            "POST",
+            "/orders",
+            None,
+            Some(json!({"payment_method": "cash"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    f.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cancel_and_redeem_exactly_one_wins() {
+    for _ in 0..10 {
+        let f = setup(true, 1_000_000).await;
+        let token = f.login().await;
+        let (_, o) = f.order("wallet", &token).await;
+        let price = o["amount_cents"].as_i64().unwrap();
+        let id = o["id"].as_str().unwrap().to_string();
+        let app = f.app.clone();
+        let t = token.clone();
+        let cancel = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/orders/{id}/cancel"))
+                .header("authorization", format!("Bearer {t}"))
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        });
+        let pool = f.pool.clone();
+        let sid = f.id;
+        let redeem = tokio::spawn(async move {
+            sqlx::query(
+                "UPDATE orders SET status = 'redeemed', redeemed_at = now()
+                 WHERE student_id = $1 AND status IN ('paid', 'pending_cash')",
+            )
+            .bind(sid)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected()
+        });
+        let cancel_status = cancel.await.unwrap();
+        let redeemed = redeem.await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM orders WHERE student_id = $1")
+            .bind(f.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        if redeemed == 1 {
+            assert_eq!(cancel_status, StatusCode::CONFLICT);
+            assert_eq!(status, "redeemed");
+            assert_eq!(f.balance().await, 1_000_000 - price);
+            assert_eq!(f.movement_count().await, 1);
+        } else {
+            assert_eq!(cancel_status, StatusCode::OK);
+            assert_eq!(status, "cancelled");
+            assert_eq!(f.balance().await, 1_000_000);
+            assert_eq!(f.movement_count().await, 2);
+        }
+        f.cleanup().await;
+    }
 }

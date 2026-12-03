@@ -24,6 +24,7 @@ String formatDateTime(DateTime utc) => _dateTime.format(utc.toLocal());
 String movementKindLabel(String kind) => switch (kind) {
   'topup_simulated' => 'Carga simulada',
   'purchase' => 'Compra de vianda',
+  'refund' => 'Reembolso de pedido',
   _ => kind,
 };
 
@@ -33,7 +34,11 @@ String paymentMethodLabel(String method) => switch (method) {
   _ => method,
 };
 
-String purchaseStatusLabel(String status) => switch (status) {
-  'completed' => 'Completada',
+String orderStatusLabel(String status) => switch (status) {
+  'paid' => 'Pagado – listo para retirar',
+  'pending_cash' => 'Pendiente de pago en caja',
+  'redeemed' => 'Retirado',
+  'cancelled' => 'Cancelado',
+  'expired' => 'Vencido',
   _ => status,
 };

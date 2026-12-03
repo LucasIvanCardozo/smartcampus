@@ -72,7 +72,10 @@ class StudentRepository extends ChangeNotifier {
   Future<Wallet> wallet() => _guard(_api.wallet);
   Future<MealPrice> mealPrice() => _guard(_api.mealPrice);
   Future<List<Movement>> movements() => _guard(_api.movements);
-  Future<List<Purchase>> purchases() => _guard(_api.purchases);
+  Future<List<Order>> orders() => _guard(_api.orders);
+  Future<Order> createOrder(String paymentMethod) =>
+      _guard(() => _api.createOrder(paymentMethod));
+  Future<Order> cancelOrder(String id) => _guard(() => _api.cancelOrder(id));
   Future<TopUpResult> topUp(int amountCents) =>
       _guard(() => _api.topUp(amountCents));
 
