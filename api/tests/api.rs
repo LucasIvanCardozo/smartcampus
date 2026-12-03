@@ -867,3 +867,178 @@ async fn concurrent_cancel_and_redeem_exactly_one_wins() {
         f.cleanup().await;
     }
 }
+
+// ---- Concurrency and authorization regressions (T12 verification) ----
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12_concurrent_double_cancel_refunds_exactly_once() {
+    for _ in 0..10 {
+        let f = setup(true, 1_000_000).await;
+        let token = f.login().await;
+        let (_, o) = f.order("wallet", &token).await;
+        let id = o["id"].as_str().unwrap().to_string();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let app = f.app.clone();
+            let (t, id) = (token.clone(), id.clone());
+            set.spawn(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/orders/{id}/cancel"))
+                    .header("authorization", format!("Bearer {t}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            });
+        }
+        let mut st = vec![];
+        while let Some(r) = set.join_next().await {
+            st.push(r.unwrap());
+        }
+        let ok = st.iter().filter(|s| **s == StatusCode::OK).count();
+        let conflict = st.iter().filter(|s| **s == StatusCode::CONFLICT).count();
+        assert_eq!((ok, conflict), (1, 4), "{st:?}");
+        assert_eq!(f.balance().await, 1_000_000);
+        assert_eq!(f.movement_count().await, 2);
+        f.cleanup().await;
+    }
+}
+
+/// Real cancel endpoint vs the cashier's exact redeem UPDATE (cashier/src-tauri/src/service.rs:325-327).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12_cancel_races_the_cashier_redeem_statement() {
+    let (mut redeems, mut cancels) = (0, 0);
+    for _ in 0..20 {
+        let f = setup(true, 1_000_000).await;
+        let token = f.login().await;
+        let (_, o) = f.order("wallet", &token).await;
+        let price = o["amount_cents"].as_i64().unwrap();
+        let oid: Uuid = o["id"].as_str().unwrap().parse().unwrap();
+        let app = f.app.clone();
+        let t = token.clone();
+        let cancel = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/orders/{oid}/cancel"))
+                .header("authorization", format!("Bearer {t}"))
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        });
+        let pool = f.pool.clone();
+        let redeem = tokio::spawn(async move {
+            sqlx::query(
+                "UPDATE orders SET status = 'redeemed', redeemed_at = $1, service_id = $2, operator_id = $3
+                 WHERE id = $4 AND status IN ('paid', 'pending_cash') AND valid_until > $1
+                 RETURNING id, code, payment_method, amount_cents",
+            )
+            .bind(chrono::Utc::now())
+            .bind(Uuid::new_v4())
+            .bind("caja-probe")
+            .bind(oid)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .is_some()
+        });
+        let (cs, won) = (cancel.await.unwrap(), redeem.await.unwrap());
+        let status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+            .bind(oid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        if won {
+            redeems += 1;
+            assert_eq!(cs, StatusCode::CONFLICT);
+            assert_eq!(status, "redeemed");
+            assert_eq!(f.balance().await, 1_000_000 - price);
+            assert_eq!(f.movement_count().await, 1);
+        } else {
+            cancels += 1;
+            assert_eq!(cs, StatusCode::OK);
+            assert_eq!(status, "cancelled");
+            assert_eq!(f.balance().await, 1_000_000);
+            assert_eq!(f.movement_count().await, 2);
+        }
+        f.cleanup().await;
+    }
+    eprintln!("t12 race winners: redeem={redeems} cancel={cancels}");
+}
+
+#[tokio::test]
+async fn t12_client_student_id_is_ignored_order_goes_to_token_owner() {
+    let f = setup(true, 1_000_000).await;
+    let other = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (s, b) = f
+        .call(
+            "POST",
+            "/orders",
+            Some(&token),
+            Some(json!({"payment_method": "wallet", "student_id": other.id.to_string()})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(f.order_count().await, 1);
+    assert_eq!(other.order_count().await, 0);
+    assert_eq!(other.balance().await, 1_000_000);
+    let (s, l) = other
+        .call("GET", "/orders", Some(&other.login().await), None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(l.as_array().unwrap().len(), 0);
+    f.cleanup().await;
+    other.cleanup().await;
+}
+
+/// Deterministic interleaving: the counter's redeem holds the order row (uncommitted) while the
+/// student's cancel arrives; after the redeem commits the cancel must get 409 and refund nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12_cancel_blocked_behind_uncommitted_redeem_gets_409_and_no_refund() {
+    let f = setup(true, 1_000_000).await;
+    let token = f.login().await;
+    let (_, o) = f.order("wallet", &token).await;
+    let price = o["amount_cents"].as_i64().unwrap();
+    let oid: Uuid = o["id"].as_str().unwrap().parse().unwrap();
+    // Same statement as cashier/src-tauri/src/service.rs redeem(), left uncommitted.
+    let mut redeem = f.pool.begin().await.unwrap();
+    let won = sqlx::query(
+        "UPDATE orders SET status = 'redeemed', redeemed_at = $1, service_id = $2, operator_id = $3
+         WHERE id = $4 AND status IN ('paid', 'pending_cash') AND valid_until > $1",
+    )
+    .bind(chrono::Utc::now())
+    .bind(Uuid::new_v4())
+    .bind("caja-probe")
+    .bind(oid)
+    .execute(&mut *redeem)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(won, 1);
+    let app = f.app.clone();
+    let t = token.clone();
+    let cancel = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/orders/{oid}/cancel"))
+            .header("authorization", format!("Bearer {t}"))
+            .body(Body::empty())
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cancel.is_finished(),
+        "cancel must wait for the redeem's row lock"
+    );
+    redeem.commit().await.unwrap();
+    assert_eq!(cancel.await.unwrap(), StatusCode::CONFLICT);
+    let status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+        .bind(oid)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "redeemed");
+    assert_eq!(f.balance().await, 1_000_000 - price);
+    assert_eq!(f.movement_count().await, 1);
+    f.cleanup().await;
+}
