@@ -79,7 +79,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T8 | S8 — DB: orders table, recreate DB | inline | see commit "feat(db): replace operations with orders" (DB recreated, schema verified) |
 | T9 | S8 — cashier: order scan/redeem flow, events, simulator, tests | writer A2 | aa3b31d (done: 12 tests, clippy/fmt clean, pnpm build OK; UI not clicked) |
 | T10 | S8,S4 — api orders endpoints + student_app order/barcode/cancel | writer B2 | fec9891 (done: api 27/27, flutter 59/59, analyze clean, linux+apk builds, curl smoke) |
-| T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | — |
+| T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | — |
 
 ## Log
