@@ -58,12 +58,12 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 
 | ID | Specs | Route | Commit |
 |---|---|---|---|
-| T1 | S6,S7 — docker compose + schema + seed + analytics table/views | inline | — |
-| T2 | S3,S5,S7 — cashier: Rust core, analytics emitter, Tauri commands, React UI, metrics view, simulator bin | writer A | — |
-| T3 | S4,S7 — api (Rust axum) | writer B | — |
-| T4 | S4 — student_app (Flutter, Android+Linux) | writer C | — |
-| T5 | S1,S2 — collect data: run simulator scenarios A/B + manual sanity | inline | — |
-| T6 | S1,S2,S3,S7 — docs: tracking plan, UML architecture, scenarios A/B, README | inline | — |
+| T1 | S6,S7 — docker compose + schema + seed + analytics table/views | inline | 10100b2 (done: schema/seed/views verified via psql) |
+| T2 | S3,S5,S7 — cashier: Rust core, analytics emitter, Tauri commands, React UI, metrics view, simulator bin | writer A | 862e11d (done: 4+9 tests, clippy clean, pnpm build OK; UI not clicked manually) |
+| T3 | S4,S7 — api (Rust axum) | writer B | 7bd1675 (done: 15/15 tests, clippy clean, curl smoke) |
+| T4 | S4 — student_app (Flutter, Android+Linux) | writer C | be9b060 (done: analyze clean, 44/44 tests, linux + apk builds; not run against live API) |
+| T5 | S1,S2 — collect data: run simulator scenarios A/B + manual sanity | inline | data in DB (A: 600 svc avg 11.7 s; B: 625 svc avg 50.5 s); manual app sanity pending |
+| T6 | S1,S2,S3,S7 — docs: tracking plan, UML architecture, scenarios A/B, README | inline | 086e8cc (README pending) |
 | T7 | Risk items 2 (auth) + 4 (concurrent duplicate charge) — independent verify | gentle-ai-verify | — |
 
 ## Log
