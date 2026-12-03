@@ -1,0 +1,26 @@
+@startuml sequence-order
+title (a) El alumno hace el pedido en la app
+skinparam shadowing false
+skinparam defaultFontSize 14
+skinparam dpi 200
+actor Estudiante
+participant "App del alumno" as App
+participant "API (Rust)" as Api
+database PostgreSQL as DB
+Estudiante -> App : "Hacer pedido" (billetera o efectivo)
+App -> Api : POST /orders {payment_method}
+alt billetera
+  Api -> DB : BEGIN; UPDATE wallets SET balance = balance - precio\nWHERE balance >= precio
+  alt saldo insuficiente (0 filas)
+    Api --> App : 409 insufficient_balance
+  else OK
+    Api -> DB : INSERT order (paid) + movimiento purchase; COMMIT
+    Api --> App : 201 pedido con código SC-XXXXXX
+  end
+else efectivo
+  Api -> DB : INSERT order (pending_cash)
+  Api --> App : 201 pedido con código SC-XXXXXX
+end
+App --> Estudiante : código de barras Code128 del pedido
+
+@enduml
