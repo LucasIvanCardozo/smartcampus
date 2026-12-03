@@ -1,5 +1,5 @@
 use crate::{analytics::Emitter, error::CoreError};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgExecutor, PgPool, Row};
@@ -12,6 +12,8 @@ pub const DEFAULT_DATABASE_URL: &str =
 pub const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_PREFIX: &str = "SC-";
 const CODE_LEN: usize = 6;
+/// An attention with no valid identification this long after its last attempt is abandoned.
+const ABANDON_AFTER: Duration = Duration::seconds(60);
 
 /// The order a service identified (what the counter will redeem).
 #[derive(Debug, Clone)]
@@ -20,25 +22,49 @@ struct IdentifiedOrder {
     payment_method: String,
 }
 
-/// An in-progress attention at the counter. Kept in memory only.
+/// An in-progress attention at the counter (one per operator). Kept in memory only.
 #[derive(Debug, Clone)]
 struct ServiceSession {
     operator_id: String,
+    /// First scan attempt: the start of the metric.
     started_at: DateTime<Utc>,
+    last_attempt_at: DateTime<Utc>,
     identified_at: Option<DateTime<Utc>>,
     order: Option<IdentifiedOrder>,
 }
 
+/// An order found by its code and still open.
+#[derive(Debug, Clone)]
+struct Identified {
+    order_id: Uuid,
+    code: String,
+    student_name: String,
+    legajo: String,
+    payment_method: String,
+    amount_cents: i64,
+}
+
+/// Result of a valid scan. `service_id` is what the UI passes to `confirm_service` / `cancel_service`.
 #[derive(Debug, Clone, Serialize)]
-pub struct Identified {
-    pub order_id: Uuid,
-    pub code: String,
-    pub student_name: String,
-    pub legajo: String,
-    pub payment_method: String,
-    pub amount_cents: i64,
-    /// Stored status: `paid` (wallet) or `pending_cash`.
-    pub status: String,
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ScanOutcome {
+    /// Wallet order: redeemed by the scan itself, the meal is delivered.
+    Delivered {
+        service_id: Uuid,
+        code: String,
+        student_name: String,
+        legajo: String,
+        payment_method: String,
+        amount_cents: i64,
+    },
+    /// Cash order: the operator collects the money, then confirms (or cancels).
+    AwaitingCash {
+        service_id: Uuid,
+        code: String,
+        student_name: String,
+        legajo: String,
+        amount_cents: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,14 +181,120 @@ impl Core {
         self.services.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The payment method is unknown until an order is scanned, hence `pending`.
-    pub fn start_service(&self, operator_id: &str, now: DateTime<Utc>) -> Result<Uuid, CoreError> {
+    /// The service currently open for an operator, if any.
+    pub fn open_service(&self, operator_id: &str) -> Option<Uuid> {
+        let sessions = self.sessions();
+        let found = sessions.iter().find(|(_, s)| s.operator_id == operator_id);
+        found.map(|(id, _)| *id)
+    }
+
+    /// The scanner is always on: every code that arrives (scanned or typed) is an attempt of the operator's
+    /// current attention. The first attempt starts it (`identification_started`, payment method still
+    /// `pending`); failures keep it open; a valid wallet order is redeemed right away, a valid cash order
+    /// waits for `confirm_service`.
+    pub async fn scan(
+        &self,
+        operator_id: &str,
+        raw_input: &str,
+        method: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScanOutcome, CoreError> {
+        if !matches!(method, "scan" | "manual") {
+            return Err(CoreError::InvalidInput(format!("method {method}")));
+        }
+        let service_id = self.attention_for(operator_id, now);
+        let ident = match self.lookup_order(raw_input, now).await {
+            Ok(ident) => ident,
+            Err(e) => {
+                if !matches!(e, CoreError::Db(_)) {
+                    self.emitter.emit(
+                        "identification_failed",
+                        service_id,
+                        now,
+                        json!({ "identification_method": method, "error_reason": e.code() }),
+                    );
+                }
+                return Err(e);
+            }
+        };
+        let started_at = {
+            let mut sessions = self.sessions();
+            let session = sessions
+                .get_mut(&service_id)
+                .ok_or(CoreError::ServiceNotFound)?;
+            session.identified_at = Some(now);
+            session.order = Some(IdentifiedOrder {
+                id: ident.order_id,
+                payment_method: ident.payment_method.clone(),
+            });
+            session.started_at
+        };
+        self.emitter.emit(
+            "identification_completed",
+            service_id,
+            now,
+            json!({
+                "identification_duration_ms": (now - started_at).num_milliseconds(),
+                "identification_method": method,
+                "order_id": ident.order_id,
+                "payment_method": ident.payment_method,
+            }),
+        );
+        if ident.payment_method == "wallet" {
+            let done = self.confirm_service(service_id, now).await?;
+            Ok(ScanOutcome::Delivered {
+                service_id,
+                code: done.code,
+                student_name: ident.student_name,
+                legajo: ident.legajo,
+                payment_method: done.payment_method,
+                amount_cents: done.amount_cents,
+            })
+        } else {
+            Ok(ScanOutcome::AwaitingCash {
+                service_id,
+                code: ident.code,
+                student_name: ident.student_name,
+                legajo: ident.legajo,
+                amount_cents: ident.amount_cents,
+            })
+        }
+    }
+
+    /// Returns the operator's open attention for a new attempt, or starts one. An attention waiting for cash is
+    /// left behind by a new scan (`student_left`); one with no valid scan for over 60 s is closed first
+    /// (`identification_failed`, stamped 60 s after its last attempt).
+    fn attention_for(&self, operator_id: &str, now: DateTime<Utc>) -> Uuid {
+        let mut sessions = self.sessions();
+        let existing = sessions
+            .iter()
+            .find(|(_, s)| s.operator_id == operator_id)
+            .map(|(id, s)| (*id, s.clone()));
+        if let Some((id, session)) = existing {
+            if session.order.is_none() && !is_stale(&session, now) {
+                if let Some(open) = sessions.get_mut(&id) {
+                    open.last_attempt_at = now;
+                }
+                return id;
+            }
+            sessions.remove(&id);
+            if session.order.is_some() {
+                self.emit_cancelled(id, "student_left", now);
+            } else {
+                self.emit_cancelled(
+                    id,
+                    "identification_failed",
+                    session.last_attempt_at + ABANDON_AFTER,
+                );
+            }
+        }
         let service_id = Uuid::new_v4();
-        self.sessions().insert(
+        sessions.insert(
             service_id,
             ServiceSession {
                 operator_id: operator_id.to_string(),
                 started_at: now,
+                last_attempt_at: now,
                 identified_at: None,
                 order: None,
             },
@@ -173,61 +305,36 @@ impl Core {
             now,
             json!({ "payment_method": "pending", "operator_id": operator_id }),
         );
-        Ok(service_id)
+        service_id
     }
 
-    /// Identifies the order by its code. Failures emit `identification_failed` and keep the service open.
-    pub async fn identify_order(
-        &self,
-        service_id: Uuid,
-        raw_input: &str,
-        method: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Identified, CoreError> {
-        if !matches!(method, "scan" | "manual") {
-            return Err(CoreError::InvalidInput(format!("method {method}")));
+    /// Closes the attentions abandoned before an order was identified (the UI calls this every few seconds so
+    /// they do not linger until the next scan). Returns how many were closed.
+    pub fn expire_stale(&self, now: DateTime<Utc>) -> usize {
+        let mut sessions = self.sessions();
+        let stale: Vec<(Uuid, DateTime<Utc>)> = sessions
+            .iter()
+            .filter(|(_, s)| s.order.is_none() && is_stale(s, now))
+            .map(|(id, s)| (*id, s.last_attempt_at))
+            .collect();
+        for (id, last_attempt_at) in &stale {
+            sessions.remove(id);
+            self.emit_cancelled(
+                *id,
+                "identification_failed",
+                *last_attempt_at + ABANDON_AFTER,
+            );
         }
-        if !self.sessions().contains_key(&service_id) {
-            return Err(CoreError::ServiceNotFound);
-        }
-        match self.lookup_order(raw_input, now).await {
-            Ok(ident) => {
-                let started_at = {
-                    let mut sessions = self.sessions();
-                    let session = sessions
-                        .get_mut(&service_id)
-                        .ok_or(CoreError::ServiceNotFound)?;
-                    session.identified_at = Some(now);
-                    session.order = Some(IdentifiedOrder {
-                        id: ident.order_id,
-                        payment_method: ident.payment_method.clone(),
-                    });
-                    session.started_at
-                };
-                self.emitter.emit(
-                    "identification_completed",
-                    service_id,
-                    now,
-                    json!({
-                        "identification_duration_ms": (now - started_at).num_milliseconds(),
-                        "identification_method": method,
-                        "order_id": ident.order_id,
-                        "payment_method": ident.payment_method,
-                    }),
-                );
-                Ok(ident)
-            }
-            Err(e) if !matches!(e, CoreError::Db(_)) => {
-                self.emitter.emit(
-                    "identification_failed",
-                    service_id,
-                    now,
-                    json!({ "identification_method": method, "error_reason": e.code() }),
-                );
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
+        stale.len()
+    }
+
+    fn emit_cancelled(&self, service_id: Uuid, reason: &str, at: DateTime<Utc>) {
+        self.emitter.emit(
+            "service_cancelled",
+            service_id,
+            at,
+            json!({ "cancellation_reason": reason }),
+        );
     }
 
     async fn lookup_order(
@@ -254,7 +361,6 @@ impl Core {
             legajo: row.get("legajo"),
             payment_method: row.get("payment_method"),
             amount_cents: row.get("amount_cents"),
-            status,
         })
     }
 
@@ -377,12 +483,7 @@ impl Core {
         self.sessions()
             .remove(&service_id)
             .ok_or(CoreError::ServiceNotFound)?;
-        self.emitter.emit(
-            "service_cancelled",
-            service_id,
-            now,
-            json!({ "cancellation_reason": reason }),
-        );
+        self.emit_cancelled(service_id, reason, now);
         Ok(())
     }
 
@@ -454,6 +555,10 @@ impl Core {
             errors,
         })
     }
+}
+
+fn is_stale(session: &ServiceSession, now: DateTime<Utc>) -> bool {
+    now - session.last_attempt_at > ABANDON_AFTER
 }
 
 /// Maps an order's stored status + validity to the identification/redemption failure it implies.

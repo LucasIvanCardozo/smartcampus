@@ -1,7 +1,7 @@
 //! Thin Tauri wrappers over the core. The wall clock is read here and injected into the core.
 use crate::{
     error::CoreError,
-    service::{Identified, MetricsSummary, OpenOrder, RecentOperation, Redeemed},
+    service::{MetricsSummary, OpenOrder, RecentOperation, Redeemed, ScanOutcome},
     Core,
 };
 use chrono::Utc;
@@ -12,19 +12,19 @@ use uuid::Uuid;
 type Res<T> = Result<T, CoreError>;
 
 #[tauri::command(rename_all = "snake_case")]
-fn start_service(core: State<'_, Core>, operator_id: String) -> Res<Uuid> {
-    core.start_service(&operator_id, Utc::now())
+async fn scan(
+    core: State<'_, Core>,
+    operator_id: String,
+    raw_input: String,
+    method: String,
+) -> Res<ScanOutcome> {
+    core.scan(&operator_id, &raw_input, &method, Utc::now())
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn identify_order(
-    core: State<'_, Core>,
-    service_id: Uuid,
-    raw_input: String,
-    method: String,
-) -> Res<Identified> {
-    core.identify_order(service_id, &raw_input, &method, Utc::now())
-        .await
+fn expire_stale(core: State<'_, Core>) -> usize {
+    core.expire_stale(Utc::now())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -66,8 +66,8 @@ pub fn run() {
     tauri::Builder::default()
         .manage(core)
         .invoke_handler(tauri::generate_handler![
-            start_service,
-            identify_order,
+            scan,
+            expire_stale,
             confirm_service,
             cancel_service,
             recent_operations,

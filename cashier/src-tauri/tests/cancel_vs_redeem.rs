@@ -1,4 +1,4 @@
-//! Real cashier confirm raced against the API cancel transaction (api/src/routes.rs cancel_order).
+//! Real cashier scan (wallet auto-redeem) raced against the API cancel transaction (api/src/routes.rs cancel_order).
 mod common;
 
 use cashier_lib::error::CoreError;
@@ -60,14 +60,10 @@ async fn t12_confirm_races_student_cancel_exactly_one_wins() {
     for i in 0..rounds {
         let at = t0() + Duration::seconds(i * 600);
         let (id, code) = create_order(&core, &s, "wallet", "paid", None).await;
-        let svc = core.start_service("caja-probe", at).unwrap();
-        core.identify_order(svc, &code, "scan", at + secs(1))
-            .await
-            .unwrap();
         let pool = core.pool().clone();
         let sid = s.id;
         let (confirm, cancel_won) = tokio::join!(
-            core.confirm_service(svc, at + secs(5)),
+            core.scan("caja-probe", &code, "scan", at + secs(5)),
             tokio::spawn(async move { api_cancel(&pool, id, sid).await })
         );
         let cancel_won = cancel_won.unwrap();
@@ -81,8 +77,6 @@ async fn t12_confirm_races_student_cancel_exactly_one_wins() {
             cancels += 1;
             assert_eq!(confirm.unwrap_err(), CoreError::OrderCancelled);
             assert_eq!(state, "cancelled");
-            core.cancel_service(svc, "operator_cancelled", at + secs(6))
-                .unwrap();
         } else {
             redeems += 1;
             assert_eq!(state, "redeemed");
@@ -105,7 +99,11 @@ async fn t12_confirm_races_student_cancel_exactly_one_wins() {
     assert_eq!(not_refunded_redeemed, 0, "a redeemed order was refunded");
     let evs = events(&core, test_id).await;
     assert_eq!(of(&evs, "payment_completed").len(), redeems);
-    let failed = of(&evs, "payment_failed");
+    // The scan lost either at the lookup (identification_failed) or at the redeem (payment_failed).
+    let failed: Vec<_> = of(&evs, "payment_failed")
+        .into_iter()
+        .chain(of(&evs, "identification_failed"))
+        .collect();
     assert_eq!(failed.len(), cancels);
     assert!(failed
         .iter()

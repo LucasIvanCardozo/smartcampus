@@ -36,3 +36,9 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e1e6ec; }
 .big-number { font-size: 2rem; font-weight: 700; color: #1e5aa0; }
 .big-badge { display: inline-block; font-size: 1.5rem; padding: 12px 24px; border-radius: 10px; }
 .badge.cash { background: #b36b00; }
+.notice { font-size: 1.5rem; font-weight: 700; padding: 14px 18px; border-radius: 8px; margin: 10px 0; }
+.notice.success { color: #1f8a4c; background: #e5f6ec; }
+.error-notice { color: #b02a1c; background: #fdebe8; }
+.idle { font-size: 1.4rem; color: #5b6876; text-align: center; padding: 18px 0; }
+.cash-card { background: #fff4d6; border: 2px solid #b36b00; border-radius: 10px; padding: 14px 18px; margin: 10px 0; }
+.cash-card h3 { margin: 0 0 6px; font-size: 1.7rem; color: #8a5200; }

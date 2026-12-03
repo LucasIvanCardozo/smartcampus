@@ -2,15 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type PaymentMethod = "cash" | "wallet";
 
-export type Identified = {
-  order_id: string;
-  code: string;
-  student_name: string;
-  legajo: string;
-  payment_method: PaymentMethod;
-  amount_cents: number;
-  status: "paid" | "pending_cash";
-};
+/** Result of a valid scan: wallet orders are delivered at once, cash orders wait for the operator. */
+export type ScanOutcome =
+  | {
+      status: "delivered";
+      service_id: string;
+      code: string;
+      student_name: string;
+      legajo: string;
+      payment_method: PaymentMethod;
+      amount_cents: number;
+    }
+  | { status: "awaiting_cash"; service_id: string; code: string; student_name: string; legajo: string; amount_cents: number };
 export type Redeemed = { order_id: string; code: string; payment_method: PaymentMethod; amount_cents: number };
 export type RecentOperation = {
   order_id: string;
@@ -71,9 +74,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
-export const startService = (operator_id: string) => call<string>("start_service", { operator_id });
-export const identifyOrder = (service_id: string, raw_input: string, method: "scan" | "manual") =>
-  call<Identified>("identify_order", { service_id, raw_input, method });
+export const scan = (operator_id: string, raw_input: string, method: "scan" | "manual") =>
+  call<ScanOutcome>("scan", { operator_id, raw_input, method });
+export const expireStale = () => call<number>("expire_stale");
 export const confirmService = (service_id: string) => call<Redeemed>("confirm_service", { service_id });
 export const cancelService = (service_id: string, reason: string) => call<void>("cancel_service", { service_id, reason });
 export const recentOperations = (limit: number) => call<RecentOperation[]>("recent_operations", { limit });

@@ -4,7 +4,7 @@
 
 **Leading indicator:** Tiempo promedio de identificación y pago por estudiante.
 
-**Definición:** tiempo que transcurre desde que el operador inicia la identificación del estudiante hasta que el pago se completa correctamente.
+**Definición:** tiempo que transcurre desde que el operador inicia la identificación del estudiante hasta que el pago se completa correctamente. En la implementación, la identificación **empieza con el primer intento de escaneo** del estudiante (el lector está siempre activo y no hay botón de inicio); ver el cambio documentado en el evento 1.
 
 ```
 duration_ms      = payment_completed_at - identification_started_at
@@ -22,7 +22,7 @@ Todos los eventos los emite el **core Rust de la app del cajero** (`cashier/src-
 
 | Concepto | Valor |
 |---|---|
-| Unidad de análisis | Atención (`service_id`, UUID que se genera al presionar "Iniciar atención"). Una atención identifica y entrega **un pedido** (una vianda) |
+| Unidad de análisis | Atención (`service_id`, UUID que se genera con el primer intento de escaneo; el core mantiene una atención abierta por operador). Una atención identifica y entrega **un pedido** (una vianda) |
 | Reloj | Timestamp del core del cajero en UTC. Todas las duraciones se calculan con el mismo reloj |
 | Almacenamiento | Tabla `analytics_events` en PostgreSQL. Las propiedades específicas de cada evento van en `properties` (JSONB) |
 | `data_source` | `cashier_app` (uso real) o `simulator` (datos simulados para los escenarios) |
@@ -33,7 +33,7 @@ Todos los eventos los emite el **core Rust de la app del cajero** (`cashier/src-
 Propiedades comunes a todos los eventos: `event_id` (UUID v4, garantiza que no se duplique), `service_id`, `timestamp` (columna `occurred_at`) y `data_source`.
 
 ### 1. `identification_started`
-**Disparador:** el operador presiona **"Iniciar atención"**, antes de identificar al estudiante. En el flujo por pedidos el estudiante se identifica escaneando el código de barras de su pedido.
+**Disparador:** el **primer intento de escaneo** de una atención, válido o no, antes de identificar al estudiante. El lector de código de barras está siempre activo: cuando no hay una atención abierta del operador, el primer código que llega (leído por el lector o tipeado) la abre y emite este evento con el timestamp de ese intento. Los intentos siguientes (reintentos, tipeo manual) son parte de la misma atención. El estudiante se identifica escaneando el código de barras de su pedido.
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
@@ -44,7 +44,9 @@ Propiedades comunes a todos los eventos: `event_id` (UUID v4, garantiza que no s
 | operator_id | text | `caja-1` |
 | data_source | `cashier_app` \| `simulator` | `cashier_app` |
 
-> **Cambio respecto del plan de la cátedra:** la consigna lista `payment_method` en este evento. Acá vale siempre `pending`, porque el medio de pago lo eligió el estudiante al hacer el pedido en su app y la caja recién lo conoce cuando escanea el código. Mantenemos la propiedad para no cambiar el esquema del evento. El medio real viaja en `identification_completed` y en `payment_completed`. La métrica no se ve afectada, porque usa solo los timestamps; para segmentar por medio de pago se usa `payment_completed.payment_method`.
+> **Cambio respecto del plan de la cátedra (disparador):** la consigna dice "cuando el operador presiona *Iniciar atención*". Ese botón ya no existe: como el lector está siempre activo, el evento se genera con el primer escaneo. **La métrica conserva su significado:** sigue midiendo cuánto tarda la atención desde que empieza la identificación hasta que el pago se completa; lo único que cambia es que "empieza" ya no es una acción del operador sino el primer escaneo del estudiante. Ahora mide desde el primer escaneo hasta la entrega, así que lo que captura son las lecturas fallidas, el tipeo manual (con sus errores) y la espera del cobro en efectivo; no incluye el tiempo previo al primer escaneo ni el paso de "Iniciar atención", que desaparece. Si el estudiante se va y no hay un escaneo válido durante 60 s desde su último intento, la atención se cierra con `service_cancelled` (`identification_failed`) y no entra en el promedio.
+
+> **Cambio respecto del plan de la cátedra (propiedad):** la consigna lista `payment_method` en este evento. Acá vale siempre `pending`, porque el medio de pago lo eligió el estudiante al hacer el pedido en su app y la caja recién lo conoce cuando escanea el código. Mantenemos la propiedad para no cambiar el esquema del evento. El medio real viaja en `identification_completed` y en `payment_completed`. La métrica no se ve afectada, porque usa solo los timestamps; para segmentar por medio de pago se usa `payment_completed.payment_method`.
 
 ### 2. `identification_completed`
 **Disparador:** el sistema identifica correctamente al estudiante: el código corresponde a un pedido existente, abierto (pagado en billetera o pendiente de cobro en efectivo) y vigente.
@@ -52,7 +54,7 @@ Propiedades comunes a todos los eventos: `event_id` (UUID v4, garantiza que no s
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
 | event_id, service_id, timestamp, data_source | — | — |
-| identification_duration_ms | int | `3120` (= identificación − inicio) |
+| identification_duration_ms | int | `3120` (= identificación − primer intento de escaneo) |
 | identification_method | `scan` \| `manual` | `scan` |
 | order_id *(agregado)* | uuid | id del pedido |
 | payment_method *(agregado)* | `cash` \| `wallet` | `wallet` |
@@ -82,7 +84,7 @@ Un error de base de datos al buscar el pedido no genera este evento.
 ### 4. `payment_completed`
 **Disparador:** el canje del pedido se registra correctamente en la base de datos. Quién lo dispara depende del medio de pago:
 - **Billetera:** **automático**, justo después de un escaneo válido (`identification_completed`). El cajero no presiona nada.
-- **Efectivo:** cuando el operador presiona **"Confirmar"** en caja, después de cobrar el importe.
+- **Efectivo:** cuando el operador confirma en caja (Enter o botón "Confirmar"), después de cobrar el importe.
 
 En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa el pedido a `redeemed` se confirma; si falla, no se emite. El canje significa que se cobró y que se entregó la vianda: no hay un paso aparte de "registrar entrega".
 
@@ -93,17 +95,17 @@ En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa
 | payment_method | `cash` \| `wallet` | `wallet` |
 | amount | decimal (ARS) | `4500.00` |
 | currency | text | `ARS` |
-| total_duration_ms | int | `11850` (= confirmación − inicio) → **valor de la métrica** |
+| total_duration_ms | int | `11850` (= canje − primer intento de escaneo) → **valor de la métrica** |
 | payment_duration_ms | int | `8730` (= canje − identificación; ejemplo de efectivo. En billetera es el tiempo de ida y vuelta del sistema, del orden de 0,4 s) |
 
 **Qué significa "pago completado" con pedidos:**
 - **Efectivo:** el operador cobra el importe en caja y confirma. Es el pago real, igual que antes.
 - **Billetera:** el dinero ya se descontó cuando el estudiante hizo el pedido en la app (pago anticipado). En caja no hay paso de confirmación: el escaneo válido canjea el pedido y es el momento en que se entrega la vianda. `identification_completed` y `payment_completed` se emiten uno detrás del otro y `payment_duration_ms` es solo el tiempo de ida y vuelta del sistema (~0,4 s en el simulador).
 
-**Por qué la métrica conserva su significado:** la métrica mide cuánto tiempo dura la atención en caja desde que el operador empieza a identificar al estudiante hasta que el pago queda cerrado, es decir, cuando el estudiante ya puede retirarse con su comida. Ese punto final sigue siendo `payment_completed` en los dos medios, y se emite solo si el canje se registró. **La definición de la métrica no cambia** (inicio de la identificación → pago completado). Lo que cambia es el contenido de ese tramo: con billetera ya no incluye el descuento del saldo ni un paso manual de confirmación, y eso es justamente la mejora de producto que se busca medir. Como los tiempos de efectivo y billetera ahora son distintos por diseño, la métrica se analiza también segmentada por `payment_method` (ver [scenarios.md](scenarios.md)).
+**Por qué la métrica conserva su significado:** la métrica mide cuánto tiempo dura la atención en caja desde que empieza la identificación del estudiante (su primer escaneo) hasta que el pago queda cerrado, es decir, cuando el estudiante ya puede retirarse con su comida. Ese punto final sigue siendo `payment_completed` en los dos medios, y se emite solo si el canje se registró. **La definición de la métrica no cambia** (inicio de la identificación → pago completado; el inicio es el primer escaneo, ver evento 1). Lo que cambia es el contenido de ese tramo: con billetera ya no incluye el descuento del saldo ni un paso manual de confirmación, y eso es justamente la mejora de producto que se busca medir. Como los tiempos de efectivo y billetera ahora son distintos por diseño, la métrica se analiza también segmentada por `payment_method` (ver [scenarios.md](scenarios.md)).
 
 ### 5. `payment_failed`
-**Disparador:** falla un intento de canjear el pedido (el canje automático de billetera o el "Confirmar" de efectivo). El pedido no se canjea y la atención sigue abierta.
+**Disparador:** falla un intento de canjear el pedido (el canje automático de billetera o la confirmación de efectivo). El pedido no se canjea y la atención sigue abierta.
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
@@ -121,12 +123,19 @@ En ambos casos se genera **exclusivamente** después de que el `UPDATE` que pasa
 Ya no existe el saldo insuficiente en caja: el saldo se valida cuando el estudiante hace el pedido en la app.
 
 ### 6. `service_cancelled`
-**Disparador:** una atención iniciada termina sin completarse.
+**Disparador:** una atención iniciada termina sin completarse. Además de las cancelaciones del operador, la atención se cierra sola en dos casos: **60 s sin un escaneo válido** desde el último intento (`identification_failed`, con el timestamp del último intento + 60 s) y **un escaneo nuevo mientras un pedido en efectivo esperaba confirmación** (`student_left`: el estudiante se fue sin pagar y el siguiente ya está en el lector).
 
 | Propiedad | Tipo | Ejemplo |
 |---|---|---|
 | event_id, service_id, timestamp, data_source | — | — |
 | cancellation_reason | `operator_cancelled` \| `student_left` \| `no_cash` \| `identification_failed` | `no_cash` |
+
+| `cancellation_reason` | Cuándo |
+|---|---|
+| `no_cash` | El estudiante con un pedido en efectivo no tiene con qué pagar (el operador cancela) |
+| `operator_cancelled` | El operador cancela una atención en espera de cobro |
+| `student_left` | El operador cancela porque el estudiante se fue, o llegó un escaneo nuevo mientras el cobro en efectivo seguía pendiente |
+| `identification_failed` | Pasaron 60 s desde el último intento sin una identificación válida (regla de abandono) |
 
 `no_cash` reemplaza a `insufficient_balance`: es el estudiante con un pedido en efectivo que no tiene con qué pagar.
 
@@ -134,9 +143,9 @@ Ya no existe el saldo insuficiente en caja: el saldo se valida cuando el estudia
 
 ```
 identification_started ──► identification_failed* ──► identification_completed ──► payment_failed* ──► payment_completed
- (Iniciar atención)         (reintento de escaneo)      (pedido identificado)         (canje falla)    (canje: automático en billetera, "Confirmar" en efectivo)
+ (primer escaneo)           (reintento de escaneo)      (pedido identificado)         (canje falla)    (canje: automático en billetera, "Confirmar" en efectivo)
           │                                                                                              (métrica)
-          └──────────────────────────────── service_cancelled (en cualquier punto) ──────────────────────────
+          └──────── service_cancelled (cancelación, o 60 s sin escaneo válido, o escaneo nuevo con cobro pendiente) ────
 ```
 
 ## Consultas de la métrica (vistas en `db/init/03_metrics.sql`)

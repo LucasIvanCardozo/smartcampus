@@ -60,10 +60,10 @@ cd student_app && flutter pub get && flutter run -d linux
 ### Demo paso a paso
 
 1. En la **app del estudiante** (por ejemplo con Ana) tocá **Hacer pedido** y elegí pagar con billetera (se descuenta el saldo) o en efectivo al retirar. En **Mis pedidos** se ve el pedido con su código de barras y el código escrito (`SC-XXXXXX`). Desde ahí también se puede cancelar un pedido no retirado (la billetera se reembolsa).
-2. En la **app de caja** presioná **Iniciar atención**.
-3. Escaneá el código de barras del pedido con un lector (emula un teclado) o escribí el código y presioná Enter. Para la demo sin lector, usá los botones **Simular escaneo**: listan los pedidos abiertos de hoy.
-4. La caja muestra el alumno, el legajo y el medio de pago: "Pagado con billetera" o "Cobrar en efectivo: $ X". Si es de **billetera**, el pedido se canjea solo apenas se escanea: queda cobrado y entregado, sin presionar nada. Si es de **efectivo**, cobrá el importe y presioná **Confirmar**: recién ahí queda canjeado. Si se intenta canjear de nuevo, la caja lo rechaza.
-5. Los pedidos vencidos (valen hasta las 23:59, hora de Argentina, del día en que se hicieron), cancelados o ya canjeados dan un error de identificación.
+2. Abrí la **app de caja**: el lector está siempre activo (no hay botón de inicio) y el campo del código siempre tiene el foco. La pantalla dice "Escaneá el código del pedido".
+3. Escaneá el código de barras del pedido con un lector (emula un teclado) o escribí el código y presioná Enter. Para la demo sin lector, usá los botones **Simular escaneo** (listan los pedidos abiertos de hoy y envían el código como si el estudiante lo pasara por el lector) y **Simular lectura fallida** (envía un código ilegible).
+4. Si el pedido es de **billetera**, se canjea solo apenas se escanea: aparece unos segundos el aviso "✔ Pedido SC-XXXXXX entregado — nombre (Legajo …)", sin presionar nada. Si es de **efectivo**, la caja muestra "COBRAR EN EFECTIVO: $ X" con el nombre del estudiante: cobrá el importe y presioná **Enter** (o **Confirmar**) para canjearlo, o **Cancelar** con un motivo. Si se escanea otro código mientras un cobro en efectivo esperaba, ese cobro se cierra como "el estudiante se fue" y se atiende el nuevo. Si se intenta canjear de nuevo un pedido, la caja lo rechaza.
+5. Los pedidos vencidos (valen hasta las 23:59, hora de Argentina, del día en que se hicieron), cancelados o ya canjeados dan un error de identificación, y el campo queda listo para reintentar. La atención empieza en el primer intento de escaneo; si pasan 60 s sin un escaneo válido, se cierra sola.
 
 ### Datos simulados y métricas
 

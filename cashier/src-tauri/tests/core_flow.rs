@@ -1,108 +1,186 @@
-//! Behavior tests for the order-based cashier core against the running Postgres.
+//! Behavior tests for the always-on scanner flow of the cashier core against the running Postgres.
 mod common;
 
-use cashier_lib::error::CoreError;
+use cashier_lib::{error::CoreError, service::ScanOutcome};
 use chrono::Duration;
 use common::*;
 use uuid::Uuid;
 
+const OP: &str = "caja-test";
+
+/// A read that is not an order code (the scanner garbled the barcode).
+const NOISE: &str = "%&/(garbled)";
+
+fn delivered(o: ScanOutcome) -> (Uuid, String, String, String, String, i64) {
+    match o {
+        ScanOutcome::Delivered {
+            service_id,
+            code,
+            student_name,
+            legajo,
+            payment_method,
+            amount_cents,
+        } => (
+            service_id,
+            code,
+            student_name,
+            legajo,
+            payment_method,
+            amount_cents,
+        ),
+        other => panic!("expected delivered, got {other:?}"),
+    }
+}
+
+fn awaiting(o: ScanOutcome) -> (Uuid, String, String, String, i64) {
+    match o {
+        ScanOutcome::AwaitingCash {
+            service_id,
+            code,
+            student_name,
+            legajo,
+            amount_cents,
+        } => (service_id, code, student_name, legajo, amount_cents),
+        other => panic!("expected awaiting_cash, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn wallet_order_is_identified_and_redeemed_without_touching_the_wallet() {
+async fn first_scan_starts_the_service_with_its_own_timestamp_even_when_it_fails() {
+    let test_id = Uuid::new_v4();
+    let core = test_core(test_id).await;
+    assert_eq!(core.open_services(), 0);
+
+    let err = core
+        .scan(OP, NOISE, "scan", t0() + secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::InvalidFormat);
+    assert_eq!(core.open_services(), 1);
+
+    let evs = events(&core, test_id).await;
+    assert_eq!(evs.len(), 2);
+    let started = of(&evs, "identification_started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].occurred_at, t0() + secs(5));
+    assert_eq!(started[0].data_source, "simulator");
+    assert_eq!(started[0].props["payment_method"], "pending");
+    assert_eq!(started[0].props["operator_id"], OP);
+    let failed = of(&evs, "identification_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].service_id, started[0].service_id);
+    assert_eq!(failed[0].occurred_at, t0() + secs(5));
+    assert_eq!(failed[0].props["error_reason"], "invalid_format");
+    assert_eq!(failed[0].props["identification_method"], "scan");
+
+    cleanup(&core, test_id, &[]).await;
+}
+
+#[tokio::test]
+async fn failed_attempt_then_valid_wallet_scan_is_one_service_measured_from_the_first_attempt() {
     let test_id = Uuid::new_v4();
     let core = test_core(test_id).await;
     let price = core.meal_price().await.unwrap();
-    let s = create_student(&core, price).await; // balance after the (already made) purchase
+    let s = create_student(&core, price).await;
     let (order_id, code) = create_order(&core, &s, "wallet", "paid", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
-    let ident = core
-        .identify_order(svc, &code, "scan", t0() + secs(3))
+    core.scan(OP, NOISE, "scan", t0()).await.unwrap_err();
+    let out = core
+        .scan(OP, &code, "manual", t0() + secs(7))
         .await
         .unwrap();
-    assert_eq!(ident.order_id, order_id);
-    assert_eq!(ident.code, code);
-    assert_eq!(ident.student_name, "Test Student");
-    assert_eq!(ident.legajo, format!("T-{}", s.id));
-    assert_eq!(ident.payment_method, "wallet");
-    assert_eq!(ident.amount_cents, price);
-    assert_eq!(ident.status, "paid");
-    assert_eq!(order_state(core.pool(), order_id).await.0, "paid");
+    let (svc, got_code, name, legajo, method, amount) = delivered(out);
+    assert_eq!(got_code, code);
+    assert_eq!(name, "Test Student");
+    assert_eq!(legajo, format!("T-{}", s.id));
+    assert_eq!(method, "wallet");
+    assert_eq!(amount, price);
+    assert_eq!(
+        core.open_services(),
+        0,
+        "wallet delivery closes the service"
+    );
 
-    let done = core.confirm_service(svc, t0() + secs(9)).await.unwrap();
-    assert_eq!(done.order_id, order_id);
-    assert_eq!(done.code, code);
-    assert_eq!(done.payment_method, "wallet");
-    assert_eq!(done.amount_cents, price);
-    assert_eq!(core.open_services(), 0);
-
+    // Auto-redeem: redeemed by the scan itself, wallet untouched by the cashier.
     let (status, redeemed_at, service_id, operator) = order_state(core.pool(), order_id).await;
     assert_eq!(status, "redeemed");
-    assert_eq!(redeemed_at, Some(t0() + secs(9)));
+    assert_eq!(redeemed_at, Some(t0() + secs(7)));
     assert_eq!(service_id, Some(svc));
-    assert_eq!(operator.as_deref(), Some("caja-test"));
-    assert_eq!(
-        balance(core.pool(), &s).await,
-        price,
-        "the cashier never debits"
-    );
+    assert_eq!(operator.as_deref(), Some(OP));
+    assert_eq!(balance(core.pool(), &s).await, price);
     assert_eq!(count(core.pool(), "wallet_movements", &s).await, 0);
 
     let evs = events(&core, test_id).await;
-    assert_eq!(evs.len(), 3);
-    let started = of(&evs, "identification_started");
-    assert_eq!(started.len(), 1);
-    assert_eq!(started[0].service_id, svc);
-    assert_eq!(started[0].occurred_at, t0());
-    assert_eq!(started[0].data_source, "simulator");
-    assert_eq!(started[0].props["payment_method"], "pending");
-    assert_eq!(started[0].props["operator_id"], "caja-test");
-    let identified = of(&evs, "identification_completed");
-    assert_eq!(identified.len(), 1);
-    assert_eq!(identified[0].occurred_at, t0() + secs(3));
-    assert_eq!(identified[0].props["identification_duration_ms"], 3000);
-    assert_eq!(identified[0].props["identification_method"], "scan");
-    assert_eq!(identified[0].props["order_id"], order_id.to_string());
-    assert_eq!(identified[0].props["payment_method"], "wallet");
-    let paid = of(&evs, "payment_completed");
-    assert_eq!(paid.len(), 1);
-    assert_eq!(paid[0].service_id, svc);
-    assert_eq!(paid[0].occurred_at, t0() + secs(9));
-    assert_eq!(paid[0].props["transaction_id"], order_id.to_string());
-    assert_eq!(paid[0].props["payment_method"], "wallet");
+    let names: Vec<_> = evs.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
-        paid[0].props["amount"].as_f64().unwrap(),
-        price as f64 / 100.0
+        names,
+        [
+            "identification_started",
+            "identification_failed",
+            "identification_completed",
+            "payment_completed"
+        ]
     );
-    assert_eq!(paid[0].props["currency"], "ARS");
-    assert_eq!(paid[0].props["total_duration_ms"], 9000);
-    assert_eq!(paid[0].props["payment_duration_ms"], 6000);
+    assert!(evs.iter().all(|e| e.service_id == svc));
+    assert_eq!(evs[0].occurred_at, t0());
+    let identified = &evs[2];
+    assert_eq!(identified.occurred_at, t0() + secs(7));
+    assert_eq!(identified.props["identification_duration_ms"], 7000);
+    assert_eq!(identified.props["identification_method"], "manual");
+    assert_eq!(identified.props["order_id"], order_id.to_string());
+    assert_eq!(identified.props["payment_method"], "wallet");
+    let paid = &evs[3];
+    assert_eq!(paid.occurred_at, t0() + secs(7));
+    assert_eq!(paid.props["transaction_id"], order_id.to_string());
+    assert_eq!(paid.props["payment_method"], "wallet");
+    assert_eq!(paid.props["amount"].as_f64().unwrap(), price as f64 / 100.0);
+    assert_eq!(paid.props["currency"], "ARS");
+    assert_eq!(paid.props["total_duration_ms"], 7000);
+    assert_eq!(paid.props["payment_duration_ms"], 0);
 
     cleanup(&core, test_id, &[&s]).await;
 }
 
 #[tokio::test]
-async fn cash_order_is_redeemed_and_completes_the_payment_as_cash() {
+async fn cash_scan_awaits_and_redeems_only_when_confirmed() {
     let test_id = Uuid::new_v4();
     let core = test_core(test_id).await;
     let price = core.meal_price().await.unwrap();
     let s = create_student(&core, 0).await;
     let (order_id, code) = create_order(&core, &s, "cash", "pending_cash", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
-    let ident = core
-        .identify_order(svc, &code, "scan", t0() + secs(2))
-        .await
-        .unwrap();
-    assert_eq!(ident.payment_method, "cash");
-    assert_eq!(ident.status, "pending_cash");
-    core.confirm_service(svc, t0() + secs(20)).await.unwrap();
+    core.scan(OP, NOISE, "scan", t0()).await.unwrap_err();
+    let out = core.scan(OP, &code, "scan", t0() + secs(2)).await.unwrap();
+    let (svc, got_code, name, legajo, amount) = awaiting(out);
+    assert_eq!(got_code, code);
+    assert_eq!(name, "Test Student");
+    assert_eq!(legajo, format!("T-{}", s.id));
+    assert_eq!(amount, price);
+    assert_eq!(core.open_services(), 1);
+    assert_eq!(order_state(core.pool(), order_id).await.0, "pending_cash");
 
-    assert_eq!(order_state(core.pool(), order_id).await.0, "redeemed");
+    let done = core.confirm_service(svc, t0() + secs(20)).await.unwrap();
+    assert_eq!(done.order_id, order_id);
+    assert_eq!(done.code, code);
+    assert_eq!(done.payment_method, "cash");
+    assert_eq!(done.amount_cents, price);
+    assert_eq!(core.open_services(), 0);
+    let (status, redeemed_at, service_id, operator) = order_state(core.pool(), order_id).await;
+    assert_eq!(status, "redeemed");
+    assert_eq!(redeemed_at, Some(t0() + secs(20)));
+    assert_eq!(service_id, Some(svc));
+    assert_eq!(operator.as_deref(), Some(OP));
     assert_eq!(balance(core.pool(), &s).await, 0);
     assert_eq!(count(core.pool(), "wallet_movements", &s).await, 0);
+
     let evs = events(&core, test_id).await;
+    let identified = of(&evs, "identification_completed");
+    assert_eq!(identified.len(), 1);
+    assert_eq!(identified[0].props["payment_method"], "cash");
+    assert_eq!(identified[0].props["identification_duration_ms"], 2000);
     let paid = of(&evs, "payment_completed");
     assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].occurred_at, t0() + secs(20));
     assert_eq!(paid[0].props["payment_method"], "cash");
     assert_eq!(
         paid[0].props["amount"].as_f64().unwrap(),
@@ -115,6 +193,129 @@ async fn cash_order_is_redeemed_and_completes_the_payment_as_cash() {
 }
 
 #[tokio::test]
+async fn new_scan_while_cash_awaits_cancels_it_as_student_left() {
+    let test_id = Uuid::new_v4();
+    let core = test_core(test_id).await;
+    let s = create_student(&core, 0).await;
+    let (cash_id, cash_code) = create_order(&core, &s, "cash", "pending_cash", None).await;
+    let (wallet_id, wallet_code) = create_order(&core, &s, "wallet", "paid", None).await;
+
+    let (first, ..) = awaiting(core.scan(OP, &cash_code, "scan", t0()).await.unwrap());
+    let out = core
+        .scan(OP, &wallet_code, "scan", t0() + secs(30))
+        .await
+        .unwrap();
+    let (second, ..) = delivered(out);
+    assert_ne!(first, second, "the new scan is a new attention");
+    assert_eq!(core.open_services(), 0);
+    assert_eq!(
+        order_state(core.pool(), cash_id).await.0,
+        "pending_cash",
+        "the abandoned cash order stays open"
+    );
+    assert_eq!(order_state(core.pool(), wallet_id).await.0, "redeemed");
+    // The abandoned attention can no longer be confirmed.
+    assert_eq!(
+        core.confirm_service(first, t0() + secs(31))
+            .await
+            .unwrap_err(),
+        CoreError::ServiceNotFound
+    );
+
+    let evs = events(&core, test_id).await;
+    let cancelled = of(&evs, "service_cancelled");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].service_id, first);
+    assert_eq!(cancelled[0].occurred_at, t0() + secs(30));
+    assert_eq!(cancelled[0].props["cancellation_reason"], "student_left");
+    let started = of(&evs, "identification_started");
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[1].service_id, second);
+    assert_eq!(started[1].occurred_at, t0() + secs(30));
+    let paid = of(&evs, "payment_completed");
+    assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].service_id, second);
+
+    cleanup(&core, test_id, &[&s]).await;
+}
+
+#[tokio::test]
+async fn expire_stale_closes_an_abandoned_service_sixty_seconds_after_its_last_attempt() {
+    let test_id = Uuid::new_v4();
+    let core = test_core(test_id).await;
+
+    core.scan(OP, NOISE, "scan", t0()).await.unwrap_err();
+    core.scan(OP, NOISE, "manual", t0() + secs(10))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        core.expire_stale(t0() + secs(70)),
+        0,
+        "exactly 60 s is not stale"
+    );
+    assert_eq!(core.open_services(), 1);
+    assert_eq!(core.expire_stale(t0() + secs(71)), 1);
+    assert_eq!(core.open_services(), 0);
+    assert_eq!(core.expire_stale(t0() + secs(500)), 0, "already closed");
+
+    let evs = events(&core, test_id).await;
+    let started = of(&evs, "identification_started");
+    assert_eq!(started.len(), 1);
+    let cancelled = of(&evs, "service_cancelled");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].service_id, started[0].service_id);
+    assert_eq!(cancelled[0].occurred_at, t0() + secs(70));
+    assert_eq!(
+        cancelled[0].props["cancellation_reason"],
+        "identification_failed"
+    );
+    assert_eq!(of(&evs, "identification_failed").len(), 2);
+
+    cleanup(&core, test_id, &[]).await;
+}
+
+#[tokio::test]
+async fn a_scan_after_sixty_seconds_closes_the_stale_service_and_starts_a_new_one() {
+    let test_id = Uuid::new_v4();
+    let core = test_core(test_id).await;
+    let s = create_student(&core, 0).await;
+    let (_, code) = create_order(&core, &s, "wallet", "paid", None).await;
+
+    core.scan(OP, NOISE, "scan", t0()).await.unwrap_err();
+    // Exactly 60 s after the last attempt is still the same attention.
+    core.scan(OP, NOISE, "scan", t0() + secs(60))
+        .await
+        .unwrap_err();
+    assert_eq!(core.open_services(), 1);
+    // 61 s after the last attempt: the old attention is closed, this scan starts another.
+    let out = core
+        .scan(OP, &code, "scan", t0() + secs(121))
+        .await
+        .unwrap();
+    let (svc, ..) = delivered(out);
+
+    let evs = events(&core, test_id).await;
+    let started = of(&evs, "identification_started");
+    assert_eq!(started.len(), 2);
+    assert_ne!(started[0].service_id, svc);
+    assert_eq!(started[1].service_id, svc);
+    assert_eq!(started[1].occurred_at, t0() + secs(121));
+    let cancelled = of(&evs, "service_cancelled");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].service_id, started[0].service_id);
+    assert_eq!(cancelled[0].occurred_at, t0() + secs(120));
+    assert_eq!(
+        cancelled[0].props["cancellation_reason"],
+        "identification_failed"
+    );
+    let paid = of(&evs, "payment_completed");
+    assert_eq!(paid.len(), 1);
+    assert_eq!(paid[0].props["total_duration_ms"], 0);
+
+    cleanup(&core, test_id, &[&s]).await;
+}
+
+#[tokio::test]
 async fn identification_failures_emit_the_reason_and_keep_the_service_open() {
     let test_id = Uuid::new_v4();
     let core = test_core(test_id).await;
@@ -122,13 +323,11 @@ async fn identification_failures_emit_the_reason_and_keep_the_service_open() {
     let (_, redeemed) = create_order(&core, &s, "wallet", "redeemed", None).await;
     let (_, cancelled) = create_order(&core, &s, "cash", "cancelled", None).await;
     let (_, expired) = create_order(&core, &s, "wallet", "paid", Some(t0() - secs(1))).await;
-    let (_, at_limit) =
-        create_order(&core, &s, "cash", "pending_cash", Some(t0() + secs(20))).await;
+    let (_, at_limit) = create_order(&core, &s, "wallet", "paid", Some(t0() + secs(20))).await;
     let (_, valid) = create_order(&core, &s, "cash", "pending_cash", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
     let cases = [
-        ("%&/(garbled)", CoreError::InvalidFormat, "invalid_format"),
+        (NOISE, CoreError::InvalidFormat, "invalid_format"),
         ("", CoreError::InvalidFormat, "invalid_format"),
         ("SC-ABC", CoreError::InvalidFormat, "invalid_format"),
         ("SC-ABCDEFG", CoreError::InvalidFormat, "invalid_format"),
@@ -144,7 +343,7 @@ async fn identification_failures_emit_the_reason_and_keep_the_service_open() {
     ];
     for (i, (raw, err, reason)) in cases.iter().enumerate() {
         let got = core
-            .identify_order(svc, raw, "manual", t0() + secs(i as i64 + 1))
+            .scan(OP, raw, "manual", t0() + secs(i as i64 + 1))
             .await
             .unwrap_err();
         assert_eq!(&got, err, "input {raw:?}");
@@ -153,18 +352,24 @@ async fn identification_failures_emit_the_reason_and_keep_the_service_open() {
     }
     // `valid_until <= now` is expired: exactly at the limit is expired, one second before is fine.
     let err = core
-        .identify_order(svc, &at_limit, "scan", t0() + secs(20))
+        .scan(OP, &at_limit, "scan", t0() + secs(20))
         .await
         .unwrap_err();
     assert_eq!(err, CoreError::OrderExpired);
-    core.identify_order(svc, &at_limit, "scan", t0() + secs(19))
-        .await
-        .unwrap();
-    // The same service can still identify a good order and confirm it.
-    core.identify_order(svc, &valid, "manual", t0() + secs(30))
-        .await
-        .unwrap();
-    core.confirm_service(svc, t0() + secs(40)).await.unwrap();
+    // The same attention (all attempts within 60 s of each other) delivers the good order.
+    let (svc, ..) = delivered(
+        core.scan(OP, &at_limit, "scan", t0() + secs(19))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(core.open_services(), 0);
+    // A cash order scanned afterwards is a new attention that waits for confirmation.
+    let (svc2, ..) = awaiting(
+        core.scan(OP, &valid, "manual", t0() + secs(30))
+            .await
+            .unwrap(),
+    );
+    core.confirm_service(svc2, t0() + secs(40)).await.unwrap();
 
     let evs = events(&core, test_id).await;
     let failed = of(&evs, "identification_failed");
@@ -175,8 +380,9 @@ async fn identification_failures_emit_the_reason_and_keep_the_service_open() {
         assert_eq!(f.props["identification_method"], "manual");
     }
     assert_eq!(failed[cases.len()].props["identification_method"], "scan");
+    assert_eq!(of(&evs, "identification_started").len(), 2);
     assert_eq!(of(&evs, "identification_completed").len(), 2);
-    assert_eq!(of(&evs, "payment_completed").len(), 1);
+    assert_eq!(of(&evs, "payment_completed").len(), 2);
 
     cleanup(&core, test_id, &[&s]).await;
 }
@@ -189,7 +395,6 @@ async fn codes_are_normalized_and_the_method_is_recorded() {
     let (id, code) = create_order(&core, &s, "cash", "pending_cash", None).await;
     let short = code.trim_start_matches("SC-").to_string();
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
     for (i, raw) in [
         format!("  {}\r\n", code.to_lowercase()),
         short.to_lowercase(),
@@ -200,17 +405,25 @@ async fn codes_are_normalized_and_the_method_is_recorded() {
     .enumerate()
     {
         let method = if i % 2 == 0 { "manual" } else { "scan" };
-        let ident = core
-            .identify_order(svc, raw, method, t0() + secs(i as i64 + 1))
+        let out = core
+            .scan(OP, raw, method, t0() + secs(i as i64 + 1))
             .await
             .unwrap();
-        assert_eq!((ident.order_id, ident.code.as_str()), (id, code.as_str()));
+        let (_, got_code, ..) = awaiting(out);
+        assert_eq!(got_code, code);
     }
+    let services_before = core.open_services();
     let bad = core
-        .identify_order(svc, &short, "typed", t0() + secs(9))
+        .scan(OP, &short, "typed", t0() + secs(9))
         .await
         .unwrap_err();
     assert_eq!(bad.code(), "invalid_input");
+    assert_eq!(
+        core.open_services(),
+        services_before,
+        "rejected input changes nothing"
+    );
+    assert_eq!(order_state(core.pool(), id).await.0, "pending_cash");
 
     let evs = events(&core, test_id).await;
     let methods: Vec<_> = of(&evs, "identification_completed")
@@ -235,7 +448,10 @@ async fn confirm_without_identified_order_fails_and_redeems_nothing() {
     let s = create_student(&core, 0).await;
     let (id, _) = create_order(&core, &s, "cash", "pending_cash", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
+    core.scan(OP, NOISE, "scan", t0()).await.unwrap_err();
+    let svc = core
+        .open_service(OP)
+        .expect("the failed scan opened a service");
     let err = core.confirm_service(svc, t0() + secs(5)).await.unwrap_err();
     assert_eq!(err, CoreError::OrderNotIdentified);
     assert_eq!(core.open_services(), 1);
@@ -262,12 +478,14 @@ async fn confirm_fails_with_the_precise_reason_when_the_order_changed_after_iden
     let core = test_core(test_id).await;
     let s = create_student(&core, 0).await;
     let (cancel_id, cancel_code) = create_order(&core, &s, "cash", "pending_cash", None).await;
-    let (_, expire_code) = create_order(&core, &s, "wallet", "paid", Some(t0() + secs(10))).await;
+    let (_, expire_code) =
+        create_order(&core, &s, "cash", "pending_cash", Some(t0() + secs(10))).await;
 
-    let a = core.start_service("caja-test", t0()).unwrap();
-    core.identify_order(a, &cancel_code, "scan", t0() + secs(1))
-        .await
-        .unwrap();
+    let (a, ..) = awaiting(
+        core.scan("caja-a", &cancel_code, "scan", t0() + secs(1))
+            .await
+            .unwrap(),
+    );
     sqlx::query("UPDATE orders SET status = 'cancelled', cancelled_at = now() WHERE id = $1")
         .bind(cancel_id)
         .execute(core.pool())
@@ -277,10 +495,11 @@ async fn confirm_fails_with_the_precise_reason_when_the_order_changed_after_iden
     assert_eq!(err, CoreError::OrderCancelled);
     assert_eq!(order_state(core.pool(), cancel_id).await.0, "cancelled");
 
-    let b = core.start_service("caja-test", t0()).unwrap();
-    core.identify_order(b, &expire_code, "scan", t0() + secs(1))
-        .await
-        .unwrap();
+    let (b, ..) = awaiting(
+        core.scan("caja-b", &expire_code, "scan", t0() + secs(1))
+            .await
+            .unwrap(),
+    );
     let err = core.confirm_service(b, t0() + secs(10)).await.unwrap_err();
     assert_eq!(err, CoreError::OrderExpired);
     assert_eq!(
@@ -301,23 +520,19 @@ async fn confirm_fails_with_the_precise_reason_when_the_order_changed_after_iden
 }
 
 #[tokio::test]
-async fn repeated_confirm_of_the_same_service_redeems_once() {
+async fn repeated_confirm_and_rescan_of_a_redeemed_order_redeem_once() {
     let test_id = Uuid::new_v4();
     let core = test_core(test_id).await;
     let s = create_student(&core, 0).await;
-    let (id, code) = create_order(&core, &s, "wallet", "paid", None).await;
+    let (id, code) = create_order(&core, &s, "cash", "pending_cash", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
-    core.identify_order(svc, &code, "scan", t0() + secs(1))
-        .await
-        .unwrap();
+    let (svc, ..) = awaiting(core.scan(OP, &code, "scan", t0() + secs(1)).await.unwrap());
     core.confirm_service(svc, t0() + secs(2)).await.unwrap();
     let again = core.confirm_service(svc, t0() + secs(3)).await.unwrap_err();
     assert_eq!(again, CoreError::OrderAlreadyRedeemed);
-    // A new service cannot identify the redeemed order either.
-    let svc2 = core.start_service("caja-test", t0() + secs(4)).unwrap();
+    // Scanning the redeemed order again (as a new attention) fails too.
     let err = core
-        .identify_order(svc2, &code, "scan", t0() + secs(5))
+        .scan(OP, &code, "scan", t0() + secs(5))
         .await
         .unwrap_err();
     assert_eq!(err, CoreError::OrderAlreadyRedeemed);
@@ -334,6 +549,9 @@ async fn repeated_confirm_of_the_same_service_redeems_once() {
         of(&evs, "payment_failed")[0].props["error_reason"],
         "order_already_redeemed"
     );
+    let failed = of(&evs, "identification_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].props["error_reason"], "order_already_redeemed");
 
     cleanup(&core, test_id, &[&s]).await;
 }
@@ -345,10 +563,7 @@ async fn cancel_emits_the_event_and_closes_the_service() {
     let s = create_student(&core, 0).await;
     let (id, code) = create_order(&core, &s, "cash", "pending_cash", None).await;
 
-    let svc = core.start_service("caja-test", t0()).unwrap();
-    core.identify_order(svc, &code, "scan", t0() + secs(2))
-        .await
-        .unwrap();
+    let (svc, ..) = awaiting(core.scan(OP, &code, "scan", t0() + secs(2)).await.unwrap());
     core.cancel_service(svc, "no_cash", t0() + secs(30))
         .unwrap();
     assert_eq!(core.open_services(), 0);
@@ -394,14 +609,10 @@ async fn recent_operations_and_open_orders_list_the_right_orders() {
     let (_, second) = create_order(&core, &s, "cash", "pending_cash", day_end).await;
     let (_, open) = create_order(&core, &s, "cash", "pending_cash", day_end).await;
     let (_, expired) = create_order(&core, &s, "wallet", "paid", Some(base - secs(1))).await;
-    for (i, code) in [&first, &second].into_iter().enumerate() {
-        let at = base + secs(i as i64 * 100);
-        let svc = core.start_service("caja-test", at).unwrap();
-        core.identify_order(svc, code, "scan", at + secs(1))
-            .await
-            .unwrap();
-        core.confirm_service(svc, at + secs(5)).await.unwrap();
-    }
+    core.scan(OP, &first, "scan", base + secs(1)).await.unwrap();
+    let at = base + secs(100);
+    let (svc, ..) = awaiting(core.scan(OP, &second, "scan", at + secs(1)).await.unwrap());
+    core.confirm_service(svc, at + secs(5)).await.unwrap();
 
     let recent = core.recent_operations(2).await.unwrap();
     assert_eq!(recent.len(), 2);

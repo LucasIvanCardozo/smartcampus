@@ -3,7 +3,11 @@
 //!
 //! cargo run --bin simulate -- --scenario a|b [--days 5] [--per-day 120] [--start YYYY-MM-DD] [--seed N]
 //! cargo run --bin simulate -- --reset
-use cashier_lib::{error::CoreError, service::CODE_ALPHABET, Core};
+use cashier_lib::{
+    error::CoreError,
+    service::{ScanOutcome, CODE_ALPHABET},
+    Core,
+};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::{json, Map};
@@ -23,11 +27,10 @@ struct Params {
     typo_p: f64,
     /// The student shows an old order: expired or already redeemed.
     stale_p: f64,
-    /// ...and leaves instead of looking for the right one.
+    /// ...and walks away instead of looking for the right one (the attention is closed by the 60 s rule).
     stale_leave_p: f64,
     cancel_p: f64,
     no_cash_p: f64,
-    ident: (f64, f64),
     retry: (f64, f64),
     read_wait: (f64, f64),
     typing: (f64, f64),
@@ -36,8 +39,8 @@ struct Params {
     hiccup: (f64, f64),
 }
 
-/// Seconds between a valid scan and the automatic redeem of a wallet order (UI round trip).
-const AUTO_REDEEM: (f64, f64) = (0.2, 0.6);
+/// The one counter of the simulation (the core keeps one open attention per operator).
+const OPERATOR: &str = "sim-caja-1";
 
 fn params(scenario: &str) -> Params {
     if scenario == "A" {
@@ -51,7 +54,6 @@ fn params(scenario: &str) -> Params {
             stale_leave_p: 0.3,
             cancel_p: 0.01,
             no_cash_p: 0.02,
-            ident: (2.0, 4.0),
             retry: (3.0, 6.0),
             read_wait: (3.0, 5.0),
             typing: (6.0, 12.0),
@@ -70,7 +72,6 @@ fn params(scenario: &str) -> Params {
             stale_leave_p: 0.3,
             cancel_p: 0.05,
             no_cash_p: 0.08,
-            ident: (4.0, 9.0),
             retry: (8.0, 20.0),
             read_wait: (4.0, 8.0),
             typing: (12.0, 25.0),
@@ -310,38 +311,45 @@ fn typo(code: &str) -> String {
     chars.into_iter().collect()
 }
 
-/// One attention at the counter, driving the core with the simulated clock `t`.
-/// `stale` is an old order the student may show first (expired or already redeemed).
+/// The student walks away after failed attempts: nobody scans anymore, so once 60 s have passed since the last
+/// attempt the core closes the attention (`service_cancelled(identification_failed)`).
+fn abandon(core: &Core, t: &mut DateTime<Utc>) -> Outcome {
+    *t += Duration::seconds(61);
+    core.expire_stale(*t);
+    Outcome::Cancelled
+}
+
+/// One attention at the counter, driving the core with the simulated clock `t`. The first attempt is the
+/// student's arrival at the scanner. `stale` is an old order the student may show first (expired or redeemed).
 async fn serve(
     core: &Core,
     rng: &mut StdRng,
     p: &Params,
     code: &str,
-    wallet: bool,
     stale: Option<&str>,
     t: &mut DateTime<Utc>,
 ) -> Result<Outcome, CoreError> {
-    let svc = core.start_service("sim-caja-1", *t)?;
     let mut showing_stale = stale.is_some();
     let mut manual = false;
-    let mut identified = false;
-    for attempt in 0..5 {
+    // Time until the next attempt: none for the first one (the student arrives and passes the code).
+    let mut gap = Duration::zero();
+    let mut cash_svc = None;
+    for _ in 0..5 {
         let shown = if showing_stale {
             stale.unwrap_or(code)
         } else {
             code
         };
-        *t += secs(rng, if attempt == 0 { p.ident } else { p.retry });
-        let (raw, method) = if !manual && rng.random_bool(p.scan_fail_p) {
-            // The scanner reads nothing: wait, then the operator types the short code.
-            *t += secs(rng, p.read_wait) + secs(rng, p.typing);
-            manual = true;
+        *t += gap;
+        let mut read_failed = false;
+        let (raw, method) = if manual {
             (shown.to_string(), "manual")
-        } else if manual {
-            *t += secs(rng, p.typing);
-            (shown.to_string(), "manual")
+        } else if rng.random_bool(p.scan_fail_p) {
+            // The scanner cannot read the barcode and outputs noise; the operator then types the short code.
+            read_failed = true;
+            ("?#&%".to_string(), "scan")
         } else if rng.random_bool(p.garble_p) {
-            manual = true; // truncated read: the operator falls back to typing
+            read_failed = true; // truncated read
             (shown[..shown.len() - 2].to_string(), "scan")
         } else {
             (shown.to_string(), "scan")
@@ -351,47 +359,49 @@ async fn serve(
         } else {
             raw
         };
-        match core.identify_order(svc, &raw, method, *t).await {
-            Ok(_) => {
-                identified = true;
+        match core.scan(OPERATOR, &raw, method, *t).await {
+            Ok(ScanOutcome::Delivered { .. }) => return Ok(Outcome::Completed),
+            Ok(ScanOutcome::AwaitingCash { service_id, .. }) => {
+                cash_svc = Some(service_id);
                 break;
             }
             Err(CoreError::Db(e)) => return Err(CoreError::Db(e)),
             Err(_) if showing_stale && raw == shown => {
                 // The old order was rejected: the student leaves or looks for the right one.
                 if rng.random_bool(p.stale_leave_p) {
-                    *t += secs(rng, (2.0, 8.0));
-                    core.cancel_service(svc, "student_left", *t)?;
-                    return Ok(Outcome::Cancelled);
+                    return Ok(abandon(core, t));
                 }
                 showing_stale = false;
             }
             Err(_) => {}
         }
+        if read_failed {
+            // The operator notices the failed read and types the code.
+            manual = true;
+            gap = secs(rng, p.read_wait) + secs(rng, p.typing);
+        } else if manual {
+            gap = secs(rng, p.retry) + secs(rng, p.typing);
+        } else {
+            gap = secs(rng, p.retry);
+        }
     }
-    if !identified {
-        *t += Duration::seconds(2);
-        core.cancel_service(svc, "identification_failed", *t)?;
+    let Some(svc) = cash_svc else {
+        return Ok(abandon(core, t));
+    };
+    // Cash order: the operator collects the money and confirms, or the attention ends.
+    if rng.random_bool(p.cancel_p) {
+        *t += secs(rng, (2.0, 10.0));
+        core.cancel_service(svc, "student_left", *t)?;
         return Ok(Outcome::Cancelled);
     }
-    if wallet {
-        // Prepaid wallet orders are redeemed automatically right after a valid scan (no operator step).
-        *t += secs(rng, AUTO_REDEEM);
-    } else {
-        if rng.random_bool(p.cancel_p) {
-            *t += secs(rng, (2.0, 10.0));
-            core.cancel_service(svc, "student_left", *t)?;
-            return Ok(Outcome::Cancelled);
-        }
-        *t += secs(rng, p.cash);
-        if rng.random_bool(p.no_cash_p) {
-            *t += secs(rng, (3.0, 8.0));
-            core.cancel_service(svc, "no_cash", *t)?;
-            return Ok(Outcome::Cancelled);
-        }
-        if rng.random_bool(p.hiccup_p) {
-            *t += secs(rng, p.hiccup);
-        }
+    *t += secs(rng, p.cash);
+    if rng.random_bool(p.no_cash_p) {
+        *t += secs(rng, (3.0, 8.0));
+        core.cancel_service(svc, "no_cash", *t)?;
+        return Ok(Outcome::Cancelled);
+    }
+    if rng.random_bool(p.hiccup_p) {
+        *t += secs(rng, p.hiccup);
     }
     match core.confirm_service(svc, *t).await {
         Ok(_) => Ok(Outcome::Completed),
@@ -463,7 +473,7 @@ async fn simulate(core: &Core, scenario: &str, args: &Args) -> Result<(), CoreEr
             let mut t = arrival.max(free_at);
             let start = t;
             stats.services += 1;
-            match serve(core, &mut rng, &p, &code, wallet, stale.as_deref(), &mut t).await? {
+            match serve(core, &mut rng, &p, &code, stale.as_deref(), &mut t).await? {
                 Outcome::Completed => {
                     stats.completed += 1;
                     stats.durations_ms.push((t - start).num_milliseconds());
