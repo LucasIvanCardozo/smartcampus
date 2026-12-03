@@ -31,31 +31,36 @@ CREATE TABLE sessions (
     expires_at TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '7 days'
 );
 
--- One row per charged service (purchase). service_id UNIQUE makes confirm idempotent
--- and is the primary guard against duplicate charges.
-CREATE TABLE operations (
-    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    service_id        UUID NOT NULL UNIQUE,
-    student_id        UUID NOT NULL REFERENCES students(id),
-    operator_id       TEXT NOT NULL,
-    payment_method    TEXT NOT NULL CHECK (payment_method IN ('cash', 'wallet')),
-    amount_cents      BIGINT NOT NULL CHECK (amount_cents > 0),
-    currency          TEXT NOT NULL DEFAULT 'ARS',
-    status            TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed')),
-    data_source       TEXT NOT NULL CHECK (data_source IN ('cashier_app', 'simulator')),
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    meal_delivered_at TIMESTAMPTZ
+-- One row per meal order created by the student (one meal per order).
+-- wallet orders are paid (debited) when created; cash orders are paid at the counter.
+-- The counter redeems an order by scanning its barcode (= code); redemption means the
+-- meal was handed over. An order can be redeemed only once (status transition + UNIQUE service_id).
+CREATE TABLE orders (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code           TEXT NOT NULL UNIQUE,            -- printed under the barcode, e.g. SC-7K4P2Q
+    student_id     UUID NOT NULL REFERENCES students(id),
+    payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'wallet')),
+    amount_cents   BIGINT NOT NULL CHECK (amount_cents > 0),
+    currency       TEXT NOT NULL DEFAULT 'ARS',
+    status         TEXT NOT NULL CHECK (status IN ('paid', 'pending_cash', 'redeemed', 'cancelled')),
+    data_source    TEXT NOT NULL DEFAULT 'student_app' CHECK (data_source IN ('student_app', 'simulator')),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until    TIMESTAMPTZ NOT NULL,            -- end of the local (Argentina) day of creation
+    cancelled_at   TIMESTAMPTZ,
+    redeemed_at    TIMESTAMPTZ,                     -- meal delivered at the counter
+    service_id     UUID UNIQUE,                     -- counter service that redeemed it
+    operator_id    TEXT
 );
-CREATE INDEX operations_created_at_idx ON operations (created_at DESC);
-CREATE INDEX operations_student_idx ON operations (student_id, created_at DESC);
+CREATE INDEX orders_student_idx ON orders (student_id, created_at DESC);
+CREATE INDEX orders_redeemed_at_idx ON orders (redeemed_at DESC);
 
 CREATE TABLE wallet_movements (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     student_id          UUID NOT NULL REFERENCES students(id),
-    kind                TEXT NOT NULL CHECK (kind IN ('topup_simulated', 'purchase')),
+    kind                TEXT NOT NULL CHECK (kind IN ('topup_simulated', 'purchase', 'refund')),
     amount_cents        BIGINT NOT NULL,   -- positive = credit, negative = debit
     balance_after_cents BIGINT NOT NULL,
-    operation_id        UUID REFERENCES operations(id),
+    order_id            UUID REFERENCES orders(id),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX wallet_movements_student_idx ON wallet_movements (student_id, created_at DESC);

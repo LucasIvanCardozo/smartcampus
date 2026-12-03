@@ -37,6 +37,17 @@ S6 — Stack: Flutter+Dart (student), Tauri + React/TS + pure Rust core (cashier
 
 S7 — Decisions (L2): small Rust API (axum+sqlx) only for the student app; Tauri Rust core owns payment logic and writes to Postgres directly; analytics = own `analytics_events` table in Postgres written asynchronously (tokio channel) + SQL views/dashboard; data collection = manual use + simulator through the same core (scenarios A and B); docs (tracking plan, UML, scenarios) in `docs/`.
 
+S8 — Order-based flow (supersedes the DNI identification, the cashier-side wallet debit, `possible_duplicate` and the "Registrar entrega" step of S5/Design). User text (verbatim):
+"En la atencion que tiene forma de pago con billetera se debe solo escanear un codigo de barras que identifica a un pedido ya pago por el alumno. En la aplicacion del alumno se debe poder realizar un pago por anticipado y este pago que quedara en mis compras, debera tener disponible ese codigo de barras para usarlo cuando quiere retirar la comida ya pagada por el. Es decir, el escaneo no es de su dni, el escaneo es del codigo de barras del pedido ya pagado del alumno. Ademas el paso de registrar venta es innecesario, cuando se confirma el pago ya esta, se da por hecho que se entrego la comida. En caso del pago en efectiovo tambien debe ser por escaneo de la aplicacion, y en ese caso el alumno es el que decide, al momento de hacer el pedido, seleccionoa pago en efectivo y ahi se crea su codigo de barras."
+Decisions (L7): one meal per order; order valid until 23:59 Argentina time of its creation day; the student can cancel any non-redeemed order (also after expiry) and a wallet order is refunded; if the barcode can't be read the operator types the short code shown under it (identification_method `scan`/`manual`); `identification_started.payment_method = "pending"` (method unknown until the order is scanned), the real method goes in `identification_completed` and `payment_completed` — documented tracking-plan change.
+
+S8 design (binding):
+- Table `orders` (see db/init/01_schema.sql): `code` UNIQUE like `SC-7K4P2Q` (prefix `SC-` + 6 chars from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`), status `paid` (wallet, debited at creation) | `pending_cash` (cash, pay at counter) | `redeemed` | `cancelled`; "expired" is NOT stored: an open order with `valid_until <= now` is expired. `valid_until = (date_trunc('day', now() AT TIME ZONE 'America/Argentina/Buenos_Aires') + interval '1 day') AT TIME ZONE 'America/Argentina/Buenos_Aires'`. `wallet_movements.order_id`, kinds `topup_simulated` | `purchase` (wallet order, negative) | `refund` (cancel of wallet order, positive). Table `operations` no longer exists.
+- Barcode = Code128 encoding exactly the order `code`.
+- API (student): `POST /orders {payment_method: "wallet"|"cash"}` → 201 order; wallet: atomic `UPDATE wallets SET balance_cents = balance_cents - price WHERE student_id=$1 AND balance_cents >= price RETURNING` + insert order (`paid`) + movement `purchase`, all in one transaction; 0 rows → 409 `insufficient_balance`; cash: insert order `pending_cash`, no movement. `GET /orders` (replaces `/purchases`; newest first, limit 100). `POST /orders/{id}/cancel` → only own, non-redeemed, non-cancelled orders (else 409 `order_not_cancellable`, 404 `order_not_found` for others' ids); wallet → refund movement + balance back, in one transaction. Order JSON: `{id, code, payment_method, amount_cents, currency, status, created_at, valid_until, redeemed_at, cancelled_at}` where `status` is the stored status, except open orders past `valid_until` are reported as `expired`.
+- Cashier: "Iniciar atención" (no payment-method selector) → scan/type order code → shows student name + legajo, payment method, amount, state ("Pagado con billetera" / "Cobrar en efectivo: $ X") → "Confirmar" = redeem (meal delivered; no separate delivery step). Redeem is one atomic `UPDATE orders SET status='redeemed', redeemed_at=$now, service_id=$sid, operator_id=$op WHERE code=$code AND status IN ('paid','pending_cash') AND valid_until > $now RETURNING ...`; 0 rows → re-read the order to report the reason. An order can never be redeemed twice ("Evitar cobros duplicados").
+- Events: `identification_started` (payment_method `pending`, operator_id); `identification_completed` (identification_duration_ms, identification_method, + order_id, payment_method); `identification_failed` (error_reason `invalid_format` | `order_not_found` | `order_already_redeemed` | `order_cancelled` | `order_expired`); `payment_completed` on confirm (transaction_id = order id, payment_method of the order, amount, currency, total_duration_ms, payment_duration_ms); `payment_failed` (`order_already_redeemed` when lost a race between scan and confirm, `order_not_identified`, `db_error`); `service_cancelled` (`operator_cancelled` | `student_left` | `no_cash` | `identification_failed`).
+
 ## Design (shared contract — workers must follow it)
 
 Layout: `docker-compose.yml`, `db/init/*.sql` (schema + seed, run by the postgres image), `api/` (Rust axum), `cashier/` (Tauri: `src/` React, `src-tauri/` Rust), `student_app/` (Flutter), `docs/`.
@@ -63,8 +74,13 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T3 | S4,S7 — api (Rust axum) | writer B | 7bd1675 (done: 15/15 tests, clippy clean, curl smoke) |
 | T4 | S4 — student_app (Flutter, Android+Linux) | writer C | be9b060 (done: analyze clean, 44/44 tests, linux + apk builds; not run against live API) |
 | T5 | S1,S2 — collect data: run simulator scenarios A/B + manual sanity | inline | data in DB (A: 600 svc avg 11.7 s; B: 625 svc avg 50.5 s); manual app sanity pending |
-| T6 | S1,S2,S3,S7 — docs: tracking plan, UML architecture, scenarios A/B, README | inline | 086e8cc (README pending) |
+| T6 | S1,S2,S3,S7 — docs: tracking plan, UML architecture, scenarios A/B, README | inline | 086e8cc, b98fd99 (done) |
 | T7 | Risk items 2 (auth) + 4 (concurrent duplicate charge) — independent verify | gentle-ai-verify | PASS A+B (mutation-tested); regression tests d4b6b24; advisories accepted: login timing enumeration, empty 404 bodies |
+| T8 | S8 — DB: orders table, recreate DB | inline | see commit "feat(db): replace operations with orders" (DB recreated, schema verified) |
+| T9 | S8 — cashier: order scan/redeem flow, events, simulator, tests | writer A2 | — |
+| T10 | S8,S4 — api orders endpoints + student_app order/barcode/cancel | writer B2 | — |
+| T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | — |
+| T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | — |
 
 ## Log
 
@@ -74,3 +90,5 @@ L3 — Environment: Flutter 3.50.1, Dart MCP configured in `.pi/mcp.json`, Flutt
 
 L4 — Quota pause: user said "se pausaron ambos agentes por el limite de la cuota, ya se recupero! volvelos a lanzar para que continuen su trabajo" → T2/T4 workers resumed and completed.
 L5 — T7 verifier: auth and duplicate-charge PASS; FOR UPDATE regression gap closed with tests/concurrency_probe.rs. Manual GUI click-through of cashier and student app left to the user.
+L6 — User change request (verbatim in S8): "Me gusto mucho, pero hay un par de cambios que son necesarios: ..." (barcode of a prepaid/cash order instead of DNI; no delivery step).
+L7 — User decisions: payment_method "pending" at start, real one at scan; fallback = typing the short order code; order valid for the day, student may cancel (refund if wallet); one meal per order. DB recreation authorized ("Sí, recreala").
