@@ -1,0 +1,9 @@
+.pi/
+.agents/
+skills-lock.json
+target/
+node_modules/
+dist/
+.dart_tool/
+build/
+*.log
