@@ -139,7 +139,7 @@ identification_started ──► identification_failed* ──► identification
 
 | Vista | Uso |
 |---|---|
-| `v_service_durations` | `duration_ms` de cada atención válida y completada. Su columna `payment_method` sale de `identification_started` y por eso vale `pending`: para segmentar por medio de pago se usa `payment_completed.properties->>'payment_method'` |
+| `v_service_durations` | `duration_ms` de cada atención válida y completada. Su columna `payment_method` sale de `payment_completed` (el medio real del pedido), así que sirve para segmentar la métrica por medio de pago |
 | `v_metric_daily` | Promedio (la métrica), p50, p90 y volumen por día y `data_source` |
 | `v_service_outcomes` | Embudo: atenciones iniciadas, completadas, canceladas, con errores de identificación y con errores de pago |
 | `v_error_reasons` | Desglose de errores y cancelaciones por motivo |
