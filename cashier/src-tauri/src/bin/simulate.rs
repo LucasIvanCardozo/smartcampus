@@ -31,11 +31,13 @@ struct Params {
     retry: (f64, f64),
     read_wait: (f64, f64),
     typing: (f64, f64),
-    wallet_confirm: (f64, f64),
     cash: (f64, f64),
     hiccup_p: f64,
     hiccup: (f64, f64),
 }
+
+/// Seconds between a valid scan and the automatic redeem of a wallet order (UI round trip).
+const AUTO_REDEEM: (f64, f64) = (0.2, 0.6);
 
 fn params(scenario: &str) -> Params {
     if scenario == "A" {
@@ -53,7 +55,6 @@ fn params(scenario: &str) -> Params {
             retry: (3.0, 6.0),
             read_wait: (3.0, 5.0),
             typing: (6.0, 12.0),
-            wallet_confirm: (1.0, 3.0),
             cash: (10.0, 20.0),
             hiccup_p: 0.15,
             hiccup: (5.0, 12.0),
@@ -73,7 +74,6 @@ fn params(scenario: &str) -> Params {
             retry: (8.0, 20.0),
             read_wait: (4.0, 8.0),
             typing: (12.0, 25.0),
-            wallet_confirm: (3.0, 8.0),
             cash: (25.0, 40.0),
             hiccup_p: 0.2,
             hiccup: (10.0, 25.0),
@@ -374,19 +374,24 @@ async fn serve(
         core.cancel_service(svc, "identification_failed", *t)?;
         return Ok(Outcome::Cancelled);
     }
-    if rng.random_bool(p.cancel_p) {
-        *t += secs(rng, (2.0, 10.0));
-        core.cancel_service(svc, "student_left", *t)?;
-        return Ok(Outcome::Cancelled);
-    }
-    *t += secs(rng, if wallet { p.wallet_confirm } else { p.cash });
-    if !wallet && rng.random_bool(p.no_cash_p) {
-        *t += secs(rng, (3.0, 8.0));
-        core.cancel_service(svc, "no_cash", *t)?;
-        return Ok(Outcome::Cancelled);
-    }
-    if rng.random_bool(p.hiccup_p) {
-        *t += secs(rng, p.hiccup);
+    if wallet {
+        // Prepaid wallet orders are redeemed automatically right after a valid scan (no operator step).
+        *t += secs(rng, AUTO_REDEEM);
+    } else {
+        if rng.random_bool(p.cancel_p) {
+            *t += secs(rng, (2.0, 10.0));
+            core.cancel_service(svc, "student_left", *t)?;
+            return Ok(Outcome::Cancelled);
+        }
+        *t += secs(rng, p.cash);
+        if rng.random_bool(p.no_cash_p) {
+            *t += secs(rng, (3.0, 8.0));
+            core.cancel_service(svc, "no_cash", *t)?;
+            return Ok(Outcome::Cancelled);
+        }
+        if rng.random_bool(p.hiccup_p) {
+            *t += secs(rng, p.hiccup);
+        }
     }
     match core.confirm_service(svc, *t).await {
         Ok(_) => Ok(Outcome::Completed),

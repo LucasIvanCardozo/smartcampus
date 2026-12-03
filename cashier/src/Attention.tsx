@@ -75,29 +75,41 @@ export default function Attention({ operatorId, onChanged }: { operatorId: strin
       onChanged();
     });
 
+  /** Redeems the identified order (meal delivered). */
+  async function redeem() {
+    try {
+      setDone(await confirmService(serviceId));
+      setPhase("done");
+      onChanged();
+    } catch (e) {
+      // The order cannot be redeemed anymore (redeemed elsewhere, cancelled, expired): scan another one.
+      if (["order_already_redeemed", "order_cancelled", "order_expired"].includes((e as AppError).code)) {
+        setIdent(null);
+        setPhase("identify");
+      }
+      throw e;
+    }
+  }
+
   const identify = (raw: string, how: "scan" | "manual") =>
     run(async () => {
       setError(null);
       setCode("");
-      setIdent(await identifyOrder(serviceId, raw, how));
-      setPhase("confirm");
+      const order = await identifyOrder(serviceId, raw, how);
+      setIdent(order);
+      // Prepaid wallet orders need no operator decision: a valid scan redeems them right away.
+      // Cash orders stop at the confirm step so the operator can collect the money first.
+      if (order.payment_method === "wallet") {
+        await redeem();
+      } else {
+        setPhase("confirm");
+      }
     });
 
   const confirm = () =>
     run(async () => {
       setError(null);
-      try {
-        setDone(await confirmService(serviceId));
-        setPhase("done");
-        onChanged();
-      } catch (e) {
-        // The order cannot be redeemed anymore (redeemed elsewhere, cancelled, expired): scan another one.
-        if (["order_already_redeemed", "order_cancelled", "order_expired"].includes((e as AppError).code)) {
-          setIdent(null);
-          setPhase("identify");
-        }
-        throw e;
-      }
+      await redeem();
     });
 
   const cancel = () =>
