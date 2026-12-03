@@ -48,6 +48,8 @@ S8 design (binding):
 - Cashier: "Iniciar atención" (no payment-method selector) → scan/type order code → shows student name + legajo, payment method, amount, state ("Pagado con billetera" / "Cobrar en efectivo: $ X") → "Confirmar" = redeem (meal delivered; no separate delivery step). Redeem is one atomic `UPDATE orders SET status='redeemed', redeemed_at=$now, service_id=$sid, operator_id=$op WHERE code=$code AND status IN ('paid','pending_cash') AND valid_until > $now RETURNING ...`; 0 rows → re-read the order to report the reason. An order can never be redeemed twice ("Evitar cobros duplicados").
 - Events: `identification_started` (payment_method `pending`, operator_id); `identification_completed` (identification_duration_ms, identification_method, + order_id, payment_method); `identification_failed` (error_reason `invalid_format` | `order_not_found` | `order_already_redeemed` | `order_cancelled` | `order_expired`); `payment_completed` on confirm (transaction_id = order id, payment_method of the order, amount, currency, total_duration_ms, payment_duration_ms); `payment_failed` (`order_already_redeemed` when lost a race between scan and confirm, `order_not_identified`, `db_error`); `service_cancelled` (`operator_cancelled` | `student_left` | `no_cash` | `identification_failed`).
 
+S9 — Wallet auto-redeem (amends S8). User text (verbatim): "quiero quitar un paso del flujo al escanear un pago con billetera (no con efectivo), quiero que al escanear el codigo de barra directamente, no deba el cajero poner confirmar, sino que directamente se cobre una vez escaneado correctamente." → wallet orders are redeemed right after a valid scan; cash orders keep "Confirmar".
+
 ## Design (shared contract — workers must follow it)
 
 Layout: `docker-compose.yml`, `db/init/*.sql` (schema + seed, run by the postgres image), `api/` (Rust axum), `cashier/` (Tauri: `src/` React, `src-tauri/` Rust), `student_app/` (Flutter), `docs/`.
@@ -81,6 +83,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T10 | S8,S4 — api orders endpoints + student_app order/barcode/cancel | writer B2 | fec9891 (done: api 27/27, flutter 59/59, analyze clean, linux+apk builds, curl smoke) |
 | T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
 | T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
+| T13 | S9 — wallet auto-redeem in cashier UI + simulator; rerun A/B; docs | inline + docs writer | bfc957a (code: pnpm build, 13 tests, clippy OK; A 6.7 s, B 43.5 s); docs pending |
 
 ## Log
 
@@ -93,3 +96,4 @@ L5 — T7 verifier: auth and duplicate-charge PASS; FOR UPDATE regression gap cl
 L6 — User change request (verbatim in S8): "Me gusto mucho, pero hay un par de cambios que son necesarios: ..." (barcode of a prepaid/cash order instead of DNI; no delivery step).
 L7 — User decisions: payment_method "pending" at start, real one at scan; fallback = typing the short order code; order valid for the day, student may cancel (refund if wallet); one meal per order. DB recreation authorized ("Sí, recreala").
 L8 — T12 verifier: order redeem/cancel/refund/auth PASS; weak cancel-race test complemented with deterministic lock-interleaving test.
+L9 — User: "perfectoi, igual quiero quitar un paso del flujo al escanear un pago con billetera ..." (S9).
