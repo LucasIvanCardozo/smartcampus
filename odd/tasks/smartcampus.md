@@ -80,7 +80,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T9 | S8 — cashier: order scan/redeem flow, events, simulator, tests | writer A2 | aa3b31d (done: 12 tests, clippy/fmt clean, pnpm build OK; UI not clicked) |
 | T10 | S8,S4 — api orders endpoints + student_app order/barcode/cancel | writer B2 | fec9891 (done: api 27/27, flutter 59/59, analyze clean, linux+apk builds, curl smoke) |
 | T11 | S1,S2,S3,S8 — rerun simulator A/B; update tracking plan, UML, architecture, scenarios, README | after T9/T10 | f69a780 (done: A 8.9 s, B 47.3 s; docs cross-checked vs DB; UML rendered) |
-| T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | — |
+| T12 | Risk item 2/4 — verify order redeem/cancel/refund concurrency | gentle-ai-verify | PASS 1-5 (mutation-tested); regression tests 17b6cb3; advisory accepted: redeem expiry uses cashier clock |
 
 ## Log
 
@@ -92,3 +92,4 @@ L4 — Quota pause: user said "se pausaron ambos agentes por el limite de la cuo
 L5 — T7 verifier: auth and duplicate-charge PASS; FOR UPDATE regression gap closed with tests/concurrency_probe.rs. Manual GUI click-through of cashier and student app left to the user.
 L6 — User change request (verbatim in S8): "Me gusto mucho, pero hay un par de cambios que son necesarios: ..." (barcode of a prepaid/cash order instead of DNI; no delivery step).
 L7 — User decisions: payment_method "pending" at start, real one at scan; fallback = typing the short order code; order valid for the day, student may cancel (refund if wallet); one meal per order. DB recreation authorized ("Sí, recreala").
+L8 — T12 verifier: order redeem/cancel/refund/auth PASS; weak cancel-race test complemented with deterministic lock-interleaving test.
