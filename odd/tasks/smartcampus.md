@@ -90,7 +90,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | 4631cf9 (done: 18 tests, clippy OK, pnpm build OK, app starts; A 2.5 s, B 36.8 s; UI not clicked) |
 | T15 | S2 — payment_completed stamped after measured server processing (no 0 ms services); DB reset to seed + simulator data | inline | bdd1e78 (RED→GREEN, 19 tests; wallet p50 4 ms) |
 | T16 | S1 — TP U4 PDF (Typst) in TP/entrega/ | writer + inline fix | 29c8563 (10 pages; sequence diagram split in two for legibility) |
-| T17 | S1 — revise TP PDF with team feedback (L14) | writer | — |
+| T17 | S1 — revise TP PDF with team feedback (L14) | writer | 29415bb (9 pages; greps clean; lagging only in leading justification) |
 
 ## Log
 
