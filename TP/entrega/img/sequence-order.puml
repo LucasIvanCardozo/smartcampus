@@ -5,22 +5,20 @@ skinparam defaultFontSize 14
 skinparam dpi 200
 actor Estudiante
 participant "App del alumno" as App
-participant "API (Rust)" as Api
-database PostgreSQL as DB
-Estudiante -> App : "Hacer pedido" (billetera o efectivo)
-App -> Api : POST /orders {payment_method}
+participant "API REST" as Api
+database "Base de datos" as DB
+Estudiante -> App : hace el pedido (billetera o efectivo)
+App -> Api : solicitud de pedido
 alt billetera
-  Api -> DB : BEGIN; UPDATE wallets SET balance = balance - precio\nWHERE balance >= precio
-  alt saldo insuficiente (0 filas)
-    Api --> App : 409 insufficient_balance
-  else OK
-    Api -> DB : INSERT order (paid) + movimiento purchase; COMMIT
-    Api --> App : 201 pedido con código SC-XXXXXX
+  Api -> DB : descuenta el saldo y crea el pedido (pagado)\nen una sola operación
+  alt saldo insuficiente
+    Api --> App : error: saldo insuficiente
+  else saldo suficiente
+    Api --> App : pedido con su código
   end
 else efectivo
-  Api -> DB : INSERT order (pending_cash)
-  Api --> App : 201 pedido con código SC-XXXXXX
+  Api -> DB : crea el pedido (pendiente de cobro)
+  Api --> App : pedido con su código
 end
-App --> Estudiante : código de barras Code128 del pedido
-
+App --> Estudiante : código de barras del pedido
 @enduml

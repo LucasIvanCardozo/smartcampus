@@ -1,0 +1,22 @@
+@startuml deployment
+title Diagrama de despliegue
+skinparam shadowing false
+skinparam defaultFontSize 14
+skinparam dpi 200
+node "Celular (Android) o PC (Linux)\ndel estudiante" as Phone {
+  artifact "App del alumno" as A1
+}
+node "PC de caja del comedor" {
+  artifact "App del cajero" as A2
+  node "Lector de código de barras" as Scan
+}
+node "Servidor del campus" {
+  artifact "API REST" as A3
+  database "PostgreSQL" as PG
+}
+A1 --> A3 : HTTP / JSON
+A3 --> PG
+A2 --> PG : red del campus
+Scan --> A2 : USB
+Scan ..> Phone : lee el código\nde la pantalla
+@enduml

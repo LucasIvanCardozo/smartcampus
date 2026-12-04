@@ -5,65 +5,42 @@ skinparam defaultFontSize 14
 skinparam dpi 200
 actor Estudiante
 actor Operador
-participant "UI React" as UI
-participant "Core Rust\n(Servicio de atención)" as Core
-participant "Analytics Emitter\n(tarea background)" as Em
-database PostgreSQL as DB
-note over UI, Core : El lector está siempre activo: no hay botón de inicio.\nEl campo del código siempre tiene el foco.
-
-Estudiante -> UI : pasa el código de barras del celular por el lector\n(o el operador lo tipea si no se lee)
-UI -> Core : scan(operator_id, código, scan | manual)
-alt no hay atención abierta del operador
-  Core ->> Em : identification_started (payment_method = pending)\ntimestamp = primer intento = inicio de la métrica
-else atención abierta con último intento hace más de 60 s
-  Core ->> Em : service_cancelled(identification_failed)\nstamp = último intento + 60 s, y empieza una atención nueva
-else atención abierta esperando efectivo
-  Core ->> Em : service_cancelled(student_left), y empieza una atención nueva
-else atención abierta con un intento reciente
-  note over Core : el intento se suma a la misma atención
+participant "Pantalla de\nla app del cajero" as UI
+participant "Núcleo de\nla aplicación" as Core
+participant "Registro\nde eventos" as Em
+database "Base de datos" as DB
+note over UI, Core : El lector está siempre activo: no hay botón de inicio.
+Estudiante -> UI : pasa el código de barras por el lector
+UI -> Core : código leído
+opt es el primer intento de la atención
+  Core ->> Em : identification_started
 end
-Core -> DB : SELECT order + alumno
-alt código inválido / inexistente / ya canjeado / cancelado / vencido
-  Core ->> Em : identification_failed(error_reason)
-  Core --> UI : error (la atención sigue abierta: reintento)
-else identificado
-  Core ->> Em : identification_completed(identification_duration_ms,\norder_id, payment_method)
-end
-
-alt pedido de billetera (ya pagado)
-  note over UI, Core : Sin confirmación: el mismo scan canjea el pedido
-  Core -> DB : UPDATE orders SET status = redeemed, service_id\nWHERE status IN (paid, pending_cash) AND valid_until > ahora
-  alt 0 filas (otro lo canjeó, cancelado o vencido)
-    Core ->> Em : payment_failed(error_reason)
-    Core --> UI : error
-  else canjeado (vianda entregada)
-    Core ->> Em : payment_completed(total_duration_ms, payment_duration_ms)
-    Core --> UI : delivered: pedido, alumno, legajo, medio, importe
-    UI --> Operador : aviso "Pedido entregado" (sin botones)
-  end
-else pedido en efectivo
-  Core --> UI : awaiting_cash: alumno, legajo, importe
-  UI --> Operador : "COBRAR EN EFECTIVO: $ X"
-  alt el operador cobra y confirma (Enter)
-    Operador -> UI : Confirmar
-    UI -> Core : confirm_service(service_id)
-    Core -> DB : UPDATE orders SET status = redeemed ... (mismo canje atómico)
-    alt 0 filas
-      Core ->> Em : payment_failed(error_reason)
-      Core --> UI : error
+Core -> DB : busca el pedido
+alt código inválido, inexistente, canjeado, cancelado o vencido
+  Core ->> Em : identification_failed
+  Core --> UI : aviso de error (se puede reintentar)
+else pedido válido
+  Core ->> Em : identification_completed
+  alt pedido de billetera (ya pagado)
+    Core -> DB : canjea el pedido (una sola vez)
+    alt ya canjeado, cancelado o vencido
+      Core ->> Em : payment_failed
     else canjeado
-      Core ->> Em : payment_completed(total_duration_ms, payment_duration_ms)
-      Core --> UI : entregado
+      Core ->> Em : payment_completed
+      UI --> Operador : aviso "Pedido entregado"
     end
-  else cancela (no_cash | operator_cancelled | student_left)
-    Operador -> UI : Cancelar
-    UI -> Core : cancel_service(service_id, motivo)
-    Core ->> Em : service_cancelled(motivo)
+  else pedido en efectivo
+    UI --> Operador : "Cobrar en efectivo: $ X"
+    alt el operador cobra y confirma
+      Operador -> UI : Confirmar
+      Core -> DB : canjea el pedido (una sola vez)
+      Core ->> Em : payment_completed
+    else el operador cancela
+      Operador -> UI : Cancelar (con motivo)
+      Core ->> Em : service_cancelled
+    end
   end
 end
-opt cada ~10 s
-  UI -> Core : expire_stale()
-  Core ->> Em : service_cancelled(identification_failed) de las atenciones abandonadas
-end
-Em ->> DB : INSERT analytics_events (en lote, fuera del flujo de atención)
+note over UI, Core : Si pasan 60 s sin un escaneo válido, la atención se cierra\ncon service_cancelled (identification_failed).
+Em ->> DB : guarda los eventos en segundo plano
 @enduml

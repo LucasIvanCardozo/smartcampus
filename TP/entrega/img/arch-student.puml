@@ -1,0 +1,21 @@
+@startuml arch-student
+title App del alumno — arquitectura
+skinparam shadowing false
+skinparam defaultFontSize 14
+skinparam dpi 200
+skinparam componentStyle rectangle
+skinparam nodesep 30
+skinparam ranksep 35
+left to right direction
+actor Estudiante
+package "App del alumno (Flutter)" {
+  component "Pantallas\n(sesión, billetera, pedidos,\ncódigo de barras)" as UI
+  component "Capa de datos\n(cliente HTTP)" as Data
+}
+component "API REST\n(autenticación, billetera, pedidos)" as API
+database "Base de datos\nPostgreSQL" as DB
+Estudiante --> UI
+UI --> Data
+Data --> API : HTTP / JSON
+API --> DB
+@enduml

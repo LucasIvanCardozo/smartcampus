@@ -1,0 +1,28 @@
+@startuml arch-cashier
+title App del cajero — arquitectura
+skinparam shadowing false
+skinparam defaultFontSize 14
+skinparam dpi 200
+skinparam componentStyle rectangle
+skinparam nodesep 30
+skinparam ranksep 35
+actor Operador
+component "Lector de\ncódigo de barras" as Scanner
+package "App del cajero (escritorio)" {
+  component "UI de escritorio" as UI
+  package "Núcleo de la aplicación" {
+    component "Atención y canje\nde pedidos" as Core
+    component "Registro de eventos" as Events
+  }
+  component "Tablero de métricas" as Dash
+}
+database "Base de datos PostgreSQL\n(pedidos y eventos)" as DB
+Scanner --> UI : código leído
+Operador --> UI
+UI --> Core
+Core ..> Events : cada paso
+Core --> DB : pedidos
+Events --> DB : eventos\n(en segundo plano)
+DB --> Dash : eventos
+Dash --> UI : pestaña Métricas
+@enduml

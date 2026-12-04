@@ -102,31 +102,33 @@ Del TP de Métricas I seleccionamos el siguiente _leading indicator_:
 
 Una operación es *válida y completada* cuando un mismo `service_id` tiene un `identification_started` y un `payment_completed` posterior. Las atenciones canceladas no entran en el promedio, pero se miden aparte (embudo y errores) para que una mejora del promedio no esconda abandonos.
 
+*Línea base:* según el TP de Métricas I, el proceso actual (DNI + efectivo + ticket) tarda aproximadamente *40 s* por estudiante.
+
 *Por qué es leading:* si baja el tiempo de cada atención, debería bajar la espera en la fila en las horas pico, que es el valor del producto. El indicador se mueve antes que los resultados rezagados (_lagging_), como la satisfacción o la cantidad de viandas vendidas por franja.
 
 // ---------------------------------------------------------------- 2
 = Tracking plan
 
-Los seis eventos los emite el core Rust de la app del cajero, que es donde ocurre la atención. Todos comparten `event_id` (UUID v4), `service_id`, `timestamp` y `data_source` (`cashier_app` o `simulator`); la tabla lista solo lo que cada uno agrega.
+Los seis eventos los registra la app del cajero, que es donde ocurre la atención. Todos comparten `event_id` (identificador único), `service_id`, `timestamp` y `data_source` (`cashier_app` o `simulator`); la tabla lista solo lo que cada uno agrega.
 
 #figure(
   table(
     columns: (auto, 1fr, 1.15fr),
     [Evento], [Se genera cuando…], [Propiedades específicas],
     [`identification_started`],
-    [Llega el *primer intento de escaneo* de una atención, válido o no, antes de identificar al estudiante.],
-    [`payment_method` (siempre `pending`), `operator_id`],
+    [Llega el *primer intento de escaneo* de una atención, válido o no, antes de identificar al estudiante. La atención empieza en ese momento.],
+    [`payment_method` (siempre `pending`: el medio de pago se conoce al identificar el pedido), `operator_id`],
 
     [`identification_completed`],
     [El sistema identifica correctamente al estudiante: el código corresponde a un pedido existente, abierto y vigente.],
-    [`identification_duration_ms`, `identification_method` (`scan` | `manual`), `order_id`\*, `payment_method`\*],
+    [`identification_duration_ms`, `identification_method` (`scan` | `manual`), `order_id`, `payment_method`],
 
-    [`identification_failed` \*\*],
+    [`identification_failed`],
     [Un intento de identificación falla; la atención sigue abierta para reintentar.],
     [`identification_method`, `error_reason` (`invalid_format`, `order_not_found`, `order_already_redeemed`, `order_cancelled`, `order_expired`)],
 
     [`payment_completed`],
-    [Exclusivamente después de que el canje del pedido se confirma en la base de datos.],
+    [Exclusivamente después de que el sistema termina de procesar el canje del pedido y lo confirma. Con billetera el dinero ya se descontó al hacer el pedido y el escaneo válido lo canjea; con efectivo, el operador confirma tras cobrar.],
     [`transaction_id` (id del pedido), `payment_method`, `amount`, `currency`, `total_duration_ms` (valor de la métrica), `payment_duration_ms`],
 
     [`payment_failed`],
@@ -134,88 +136,57 @@ Los seis eventos los emite el core Rust de la app del cajero, que es donde ocurr
     [`payment_method`, `error_reason` (`order_already_redeemed`, `order_not_identified`, `db_error`, `order_cancelled`, `order_expired`, `order_not_found`)],
 
     [`service_cancelled`],
-    [Una atención iniciada termina sin completarse.],
+    [Una atención iniciada termina sin completarse; también cuando pasan 60 s desde el último intento sin un escaneo válido.],
     [`cancellation_reason` (`operator_cancelled`, `student_left`, `no_cash`, `identification_failed`)],
   ),
-  caption: [Eventos del tracking plan. \* Propiedad agregada al plan de la cátedra. \*\* Evento agregado.],
+  caption: [Eventos del tracking plan.],
   kind: table,
 )
 
-*Evento agregado: `identification_failed`.* Sin él, un error de identificación (por ejemplo, un código mal leído) quedaría mezclado con un error de pago, y en el escenario B no se podría saber qué tramo de la atención genera la demora.
-
-== Cambios respecto del plan de la cátedra
-
-Los cambios surgen del flujo por pedidos y del lector de código de barras siempre activo. En ningún caso se modifica la definición de la métrica: sigue midiendo desde que empieza la identificación hasta que el pago se completa.
-
-- *`payment_method = "pending"` en `identification_started`.* El medio de pago lo eligió el estudiante al hacer el pedido en su app; la caja lo conoce recién al escanear. El medio real viaja en `identification_completed` y en `payment_completed`, que es la propiedad que se usa para segmentar la métrica.
-- *El inicio es el primer intento de escaneo.* La consigna habla de "Iniciar atención", pero como el lector está siempre activo ese botón no existe. La métrica no incluye el tiempo previo al primer escaneo y sí las lecturas fallidas, el tipeo manual y la espera del cobro en efectivo.
-- *Regla de abandono de 60 s.* Si pasan 60 s desde el último intento sin un escaneo válido, la atención se cierra con `service_cancelled` (`identification_failed`) y no entra en el promedio.
-- *`payment_completed` con tiempo de procesamiento medido.* Su timestamp es la hora de la solicitud más el tiempo real que tardó el servidor en procesar el canje, de modo que ninguna atención mide 0 ms. Con billetera el dinero ya se descontó al hacer el pedido y el escaneo válido canjea el pedido (pago completado y vianda entregada); con efectivo, el operador confirma tras cobrar.
+El evento `identification_failed` distingue los errores de identificación (por ejemplo, un código mal leído) de los errores de pago. Sin él, ambos quedarían mezclados y en el escenario B no se podría saber qué tramo de la atención genera la demora.
 
 == Calidad del dato
 
-- `event_id` es la clave primaria: reintentar una inserción no duplica eventos.
-- `payment_completed` se emite solo después de que el canje se confirmó; una confirmación rechazada nunca cuenta como completada.
-- Un pedido se canjea una sola vez (`UPDATE` condicional y atómico, más `orders.service_id` único): no hay dos `payment_completed` para el mismo pedido.
-- Un único reloj (el del core del cajero, en UTC) calcula todas las duraciones.
-- Los datos simulados se separan con `data_source = 'simulator'` y `properties.scenario` (`A` o `B`).
-- Riesgo aceptado: como la entrega es asincrónica, un cierre abrupto de la app puede perder los eventos que seguían en cola. Afecta a la analítica, no al canje.
+- Cada evento tiene un identificador único: reintentar su registro no lo duplica.
+- `payment_completed` se registra solo después de confirmado el canje; una confirmación rechazada nunca cuenta como completada.
+- Un pedido se canjea una sola vez, por lo que no hay dos `payment_completed` para el mismo pedido.
+- Un único reloj (el de la app del cajero) calcula todas las duraciones.
+- Los datos simulados se separan con `data_source = 'simulator'` y la propiedad `scenario` (`A` o `B`).
+- Limitación: como el registro es en segundo plano, un cierre abrupto de la app puede perder los últimos eventos pendientes. Afecta a la analítica, no a los pedidos.
 
 // ---------------------------------------------------------------- 3
 = Event tracking implementado
 
-*Dónde se emiten.* Todos los eventos salen del core Rust de la app del cajero (`cashier/src-tauri`). Cada transición de la atención (`scan`, `confirm_service`, `cancel_service`, `expire_stale`) llama a `emitter.emit(evento)`. La app del alumno no emite eventos de esta métrica.
+La app del cajero registra como un evento cada paso de una atención: el primer escaneo, la identificación del pedido, el cobro, los errores y las cancelaciones. Los eventos se guardan en la base de datos del propio proyecto, en segundo plano, de modo que registrarlos no demora la atención ni agranda el tiempo que se mide. La app del alumno no registra eventos de esta métrica.
 
-*Cómo.* El `Emitter` es un módulo propio que encola el evento en un canal `tokio::mpsc`; una tarea en background lo inserta en la tabla `analytics_events` de PostgreSQL (`event_id`, `event_name`, `service_id`, `occurred_at`, `data_source` y `properties` en JSONB). El canje no espera la escritura del evento, por lo que registrar la métrica no agranda el tiempo medido.
+La métrica se calcula a partir de esos eventos: para cada atención completada se toma el tiempo entre el primer escaneo y el pago completado, y se promedia por día. Junto con el promedio se obtienen la cantidad de atenciones, el embudo (iniciadas, completadas y canceladas) y los motivos de error.
 
-*Cómo se calcula la métrica.* Cuatro vistas SQL (`db/init/03_metrics.sql`) la resuelven:
-
-#figure(
-  table(
-    columns: (auto, 1fr),
-    [Vista], [Contenido],
-    [`v_service_durations`],
-    [`duration_ms` de cada atención válida y completada: JOIN de `identification_started` con `payment_completed` por `service_id`. Su `payment_method` sale de `payment_completed`.],
-
-    [`v_metric_daily`],
-    [Por día y `data_source`: promedio (`SUM/COUNT`, la métrica), p50, p90 y volumen.],
-
-    [`v_service_outcomes`],
-    [Embudo: atenciones iniciadas, completadas, canceladas, con errores de identificación y con errores de pago.],
-
-    [`v_error_reasons`], [Desglose de errores y cancelaciones por motivo.],
-  ),
-  caption: [Vistas de la métrica.],
-  kind: table,
-)
-
-```sql
--- Métrica: promedio por día, solo uso real
-SELECT day, completed_services, avg_duration_ms / 1000.0 AS avg_seconds
-FROM v_metric_daily WHERE data_source = 'cashier_app' ORDER BY day;
-```
-
-Las mismas cifras se ven en la pestaña *Métricas* de la app del cajero, con un filtro para separar uso real de datos simulados.
+Los resultados se muestran en la pestaña *Métricas* de la app del cajero, con un filtro que separa el uso real de los datos simulados.
 
 // ---------------------------------------------------------------- 4
 = Arquitectura (modelo UML)
 
-El modelo UML tiene cuatro diagramas (fuente PlantUML en `docs/uml/`). En todos, el dinero se mueve en un solo lugar por paso: la API descuenta el saldo al crear el pedido y la caja solo canjea el pedido y emite los eventos.
+El modelo UML se compone de seis diagramas: la arquitectura de cada aplicación, el despliegue, el modelo de datos y dos secuencias. El dinero se mueve en un solo lugar por paso: la API descuenta el saldo al crear el pedido, y la caja solo canjea el pedido y registra los eventos.
 
-*Componentes.* Dos aplicaciones cliente y una base compartida. La app del alumno (Flutter) habla con una API REST mínima en Rust (axum + sqlx), necesaria porque una app móvil no puede tener credenciales de la base. La app del cajero (Tauri) lleva un core Rust que canjea pedidos y emite eventos de forma asincrónica; el simulador usa ese mismo core.
+*Arquitectura de cada aplicación.* La app del alumno consulta una API REST mínima, necesaria porque una app móvil no puede tener credenciales de la base de datos. La app del cajero trabaja directamente sobre la base: su núcleo canjea pedidos y registra los eventos en segundo plano, y un tablero de métricas los muestra.
 
 #figure(
-  image("img/components.png", width: 100%),
-  caption: [Diagrama de componentes.],
+  image("img/arch-student.png", width: 100%),
+  caption: [Arquitectura de la app del alumno.],
 )
 
-*Despliegue.* La PC de caja (lector de código de barras que emula un teclado, app del cajero) y el celular del alumno (Android o Linux) se conectan al servidor del campus, donde corren la API y PostgreSQL 17 en Docker.
+#figure(
+  image("img/arch-cashier.png", width: 66%),
+  caption: [Arquitectura de la app del cajero.],
+)
 
-*Modelo de datos.* Estudiantes, billeteras, sesiones, pedidos (`orders`, con código `SC-XXXXXX` único y estado `paid`, `pending_cash`, `redeemed` o `cancelled`), movimientos de billetera y `analytics_events`, vinculada al pedido por `service_id`.
+*Despliegue.* La PC de caja (con el lector de código de barras y la app del cajero) y el celular del alumno (Android o Linux) se conectan al servidor del campus, donde corren la API y la base de datos PostgreSQL.
+
+*Modelo de datos.* Estudiantes, billeteras, pedidos (con código único `SC-XXXXXX` y estado pagado, pendiente de cobro, canjeado o cancelado), movimientos de billetera y eventos de analítica, vinculados al pedido por la atención.
 
 #figure(
   grid(
-    columns: (1fr, 1.2fr),
+    columns: (1fr, 1.15fr),
     column-gutter: 0.6cm,
     align: bottom,
     image("img/deployment.png", width: 100%), image("img/data-model.png", width: 100%),
@@ -223,15 +194,15 @@ El modelo UML tiene cuatro diagramas (fuente PlantUML en `docs/uml/`). En todos,
   caption: [Diagramas de despliegue (izquierda) y de modelo de datos (derecha).],
 )
 
-*Secuencia.* Recorre el pedido del alumno (billetera o efectivo) y la atención en caja, con el evento que se emite en cada paso. Billetera: un escaneo válido identifica y canjea en la misma operación. Efectivo: el operador cobra y confirma, o cancela con un motivo.
+*Secuencia.* Recorre el pedido del alumno (billetera o efectivo) y la atención en caja, con el evento que se registra en cada paso. Billetera: un escaneo válido identifica y canjea en la misma operación. Efectivo: el operador cobra y confirma, o cancela con un motivo.
 
 #figure(
-  image("img/sequence-order.png", width: 75%),
+  image("img/sequence-order.png", width: 58%),
   caption: [Diagrama de secuencia (a): el alumno hace el pedido en la app (billetera o efectivo).],
 )
 
 #figure(
-  image("img/sequence-counter.png", width: 100%),
+  image("img/sequence-counter.png", height: 15.5cm),
   caption: [Diagrama de secuencia (b): atención en caja y eventos del tracking plan.],
 )
 
@@ -242,25 +213,25 @@ El modelo UML tiene cuatro diagramas (fuente PlantUML en `docs/uml/`). En todos,
     columns: (auto, 1fr),
     [Pregunta], [Respuesta],
     [Herramienta seleccionada],
-    [Solución propia sobre PostgreSQL: tabla `analytics_events`, vistas SQL de la métrica y pestaña *Métricas* en la app del cajero.],
+    [Solución propia sobre la base de datos PostgreSQL del proyecto, con un tablero de métricas en la app del cajero.],
 
     [Mecanismo de integración],
-    [Instrumentación en el código del core Rust: cada transición de la atención llama a `emitter.emit(evento)`, que encola el evento; una tarea en background lo persiste.],
+    [Instrumentación en el código de la app del cajero: cada paso de la atención genera un evento que se registra.],
 
     [SDK o API],
-    [Ni SDK de terceros ni API HTTP externa. Un módulo propio (`analytics.rs`) hace de "SDK interno", con una API interna de una sola función (`emit`) que escribe directo en la base con sqlx.],
+    [Sin SDK de terceros: un módulo propio de registro de eventos, que guarda los eventos directamente en la base de datos.],
 
     [Sincrónica o asincrónica],
-    [*Asincrónica*: canal `tokio::mpsc` y tarea consumidora; el canje no espera el guardado. Las consultas de la app del alumno a la API son sincrónicas (request/response).],
+    [*Asincrónica*: el registro se hace en segundo plano y no demora la atención. Las consultas de la app del alumno a la API son sincrónicas (pedido y respuesta).],
 
     [Justificación],
-    [(1) La métrica mide tiempo: un registro bloqueante agrandaría el valor medido. (2) La caja debe funcionar sin internet; una herramienta SaaS (PostHog, Mixpanel, Amplitude) suma dependencia externa, cuenta, costo y envío de datos de estudiantes a terceros. (3) Los eventos conviven con `orders` y se cruzan con SQL estándar. (4) Sin sobreingeniería: sin brokers ni ETL; la cola es un canal en memoria. (5) El simulador usa el mismo core y emisor que el uso real.],
+    [(1) La métrica mide tiempo: un registro que demore agrandaría el valor medido. (2) La caja debe funcionar sin internet; una herramienta de analítica externa suma dependencia, cuenta, costo y envío de datos de estudiantes a terceros. (3) Los eventos conviven con los pedidos y se cruzan con consultas estándar. (4) Sin sobreingeniería: no hay intermediarios ni procesos de carga adicionales. (5) El simulador usa el mismo núcleo y el mismo registro que el uso real.],
 
     [Atributos de calidad favorecidos],
-    [*Performance* (el tracking no suma latencia a la atención; el pago anticipado saca el débito del mostrador). *Disponibilidad* (sin dependencias externas). *Privacidad y seguridad* (los datos no salen del campus). *Integridad* de los datos de negocio (débito y canje con `UPDATE` condicional, saldo con `CHECK >= 0`). *Mantenibilidad* (un solo motor de base, SQL estándar). *Testeabilidad* (reloj inyectable). *Costo* (cero licencias).],
+    [*Performance* (el registro no suma demora a la atención; el pago anticipado saca el cobro del mostrador). *Disponibilidad* (sin dependencias externas). *Privacidad y seguridad* (los datos no salen del campus). *Integridad* (el descuento del saldo y el canje se hacen en una sola operación, sin cobros duplicados). *Mantenibilidad* (un solo motor de base de datos). *Testeabilidad* (el tiempo puede simularse en las pruebas). *Costo* (cero licencias).],
 
     [Atributos que podrían verse afectados],
-    [*Confiabilidad del dato:* un cierre abrupto pierde los eventos en cola (aceptado; `flush()` al cerrar; alternativa: tabla _outbox_). *Consistencia:* `payment_completed` se guarda milisegundos después del canje (eventual; las vistas se consultan en diferido). *Usabilidad del análisis:* sin dashboards ni cohortes listos (se pueden conectar Metabase o Grafana a las vistas). *Escalabilidad:* analítica y transacciones comparten base (suficiente para un comedor). *Portabilidad:* el esquema de eventos es propio, pero simple y exportable.],
+    [*Confiabilidad del dato:* un cierre abrupto pierde los eventos pendientes. *Consistencia:* `payment_completed` queda guardado milisegundos después del canje, por lo que las métricas se consultan en diferido. *Usabilidad del análisis:* el tablero propio no incluye cohortes ni segmentaciones avanzadas. *Escalabilidad:* analítica y pedidos comparten base, algo suficiente para un comedor. *Portabilidad:* el esquema de eventos es propio, pero simple y exportable.],
   ),
   caption: [Respuestas a los temas de la consigna sobre la arquitectura.],
   kind: table,
@@ -275,61 +246,53 @@ El modelo UML tiene cuatro diagramas (fuente PlantUML en `docs/uml/`). En todos,
     [Pieza], [Tecnología], [Funcionalidad],
     [App del alumno],
     [Flutter + Dart (Android y Linux)],
-    [Inicio y cierre de sesión; saldo; carga de saldo mediante una simulación claramente identificada; credencial digital; precio de referencia de la vianda; movimientos; *hacer un pedido* con billetera o efectivo, con su *código de barras* Code128 y el código escrito debajo; *mis pedidos* (fecha, importe y estado); cancelar un pedido no retirado (la billetera se reembolsa); ayuda básica; confirmaciones visuales.],
+    [Inicio y cierre de sesión; saldo; carga de saldo mediante una simulación claramente identificada; credencial digital; precio de referencia de la vianda; movimientos; *hacer un pedido* con billetera o efectivo, con su *código de barras* y el código escrito debajo; *mis pedidos* (fecha, importe y estado); cancelar un pedido no retirado (la billetera se reembolsa); ayuda básica; confirmaciones visuales.],
 
     [API],
-    [Rust (axum + sqlx)],
-    [REST mínima solo para la app del alumno: autenticación con token Bearer, saldo, movimientos, carga simulada, `POST /orders` (débito atómico; `409 insufficient_balance` si no alcanza), `GET /orders`, `POST /orders/{id}/cancel` (con reembolso).],
+    [Rust],
+    [Servicio REST mínimo solo para la app del alumno: autenticación, saldo, movimientos, carga simulada, creación de pedidos (con descuento del saldo en una sola operación y error si el saldo no alcanza), consulta de pedidos y cancelación con reembolso.],
 
     [App del cajero],
-    [Tauri + React/TS + core Rust],
-    [Escáner siempre activo, sin botón de inicio. *Billetera:* el escaneo válido canjea automáticamente y solo muestra el aviso de entrega. *Efectivo:* muestra "cobrar" con el nombre y el importe; el operador confirma (Enter o botón) o cancela con un motivo. Errores de identificación (formato, inexistente, vencido, ya canjeado, cancelado), *antidoble canje* (un pedido se canjea una sola vez, también en concurrencia), operaciones recientes y pestaña *Métricas*. Para la demo, botones que simulan el escaneo.],
+    [Tauri + React/TS + núcleo en Rust],
+    [Lector siempre activo, sin botón de inicio. *Billetera:* el escaneo válido canjea automáticamente y solo muestra el aviso de entrega. *Efectivo:* muestra "cobrar" con el nombre y el importe; el operador confirma (Enter o botón) o cancela con un motivo. Errores de identificación (formato, inexistente, vencido, ya canjeado, cancelado), *antidoble canje* (un pedido se canjea una sola vez, también en concurrencia), operaciones recientes y pestaña *Métricas*. Para la demo, botones que simulan el escaneo.],
   ),
   caption: [Funcionalidad implementada por pieza.],
   kind: table,
 )
 
-*Pruebas automáticas:* API, 31 pruebas; cajero, 19; app del alumno, 59. Cubren el pedido con billetera (débito atómico, saldo insuficiente, pedidos concurrentes), la cancelación con reembolso, que un pedido se canjee una sola vez (también en paralelo), los motivos de error y los eventos emitidos. La funcionalidad se muestra *en vivo* durante la presentación.
+*Pruebas automáticas:* API, 31 pruebas; cajero, 19; app del alumno, 59. Cubren el pedido con billetera (descuento atómico, saldo insuficiente, pedidos simultáneos), la cancelación con reembolso, que un pedido se canjee una sola vez (también en paralelo), los motivos de error y los eventos registrados.
 
 // ---------------------------------------------------------------- 6
 = Recopilación de datos
 
-Los datos salen de un *simulador* (`cashier/src-tauri/src/bin/simulate.rs`) que reproduce lo que haría la app del alumno (crear pedidos de billetera y de efectivo) y atiende cada código con el *mismo core del cajero*, de modo que emite los mismos eventos con el mismo emisor asincrónico. Lo único simulado es el reloj (franja pico de 12:00 a 14:30, hora de Argentina) y el comportamiento de las personas: lecturas fallidas seguidas de tipeo manual, errores de tipeo, pedidos vencidos o ya usados, estudiantes que se van y falta de efectivo. Las demoras de cada escenario son rangos propios; el tiempo previo al primer escaneo no se simula porque la métrica no lo mide.
+Los datos salen de un *simulador* que reproduce lo que haría la app del alumno (crear pedidos de billetera y de efectivo) y atiende cada código con el *mismo núcleo de la app del cajero*, de modo que registra los mismos eventos con el mismo registro en segundo plano. Lo único simulado es el reloj (franja pico de 12:00 a 14:30, hora de Argentina) y el comportamiento de las personas: lecturas fallidas seguidas de tipeo manual, errores de tipeo, pedidos vencidos o ya usados, estudiantes que se van y falta de efectivo. Las demoras de cada escenario se definen por rangos; el tiempo previo al primer escaneo no se simula porque la métrica no lo mide.
 
-Cada escenario genera 5 días hábiles con 120 atenciones por día. Los eventos quedan con `data_source = 'simulator'` y `properties.scenario = 'A' | 'B'`, separados del uso real (`cashier_app`).
-
-```bash
-cd cashier/src-tauri
-cargo run --bin simulate -- --reset        # borra solo los datos simulados
-cargo run --bin simulate -- --scenario a   # escenario A (desde 2026-11-16)
-cargo run --bin simulate -- --scenario b   # escenario B (desde 2026-11-23)
-```
+Cada escenario genera 5 días hábiles con 120 atenciones por día: el escenario A corresponde a la semana del 16/11/2026 y el B a la del 23/11/2026. Los eventos quedan con `data_source = 'simulator'` y la propiedad `scenario` (`A` o `B`), separados del uso real (`cashier_app`).
 
 // ---------------------------------------------------------------- 7
 = Escenarios y toma de decisiones
 
 == Umbrales de decisión
 
-Se definieron antes de mirar los datos. Son una propuesta del equipo; si el TP de Métricas I fijó otra línea base, se reemplazan y las conclusiones no cambian de dirección.
+La meta del indicador se evalúa sobre el promedio diario y se compara también con la línea base del TP de Métricas I: el proceso actual (DNI + efectivo + ticket) tarda aproximadamente 40 s por estudiante.
 
 #figure(
   table(
-    columns: (1fr, auto, auto),
-    [Indicador], [Objetivo], [Alerta],
-    [*Tiempo promedio de identificación y pago* (leading)], [≤ 30 s], [> 30 s durante 2 días seguidos],
-    [p90 del mismo tiempo], [≤ 45 s], [> 60 s],
-    [Tasa de atenciones completadas (guardrail)], [≥ 95 %], [< 90 %],
-    [Atenciones con error de identificación], [≤ 5 %], [> 15 %],
+    columns: (1fr, auto, auto, auto),
+    [Indicador], [Línea base], [Objetivo], [Alerta],
+    [*Tiempo promedio de identificación y pago* (leading, promedio diario)], [≈ 40 s], [≤ 10 s], [> 15 s],
+    [Atenciones completadas (guardrail)], [–], [≥ 95 %], [< 90 %],
+    [Atenciones con error de identificación (guardrail)], [–], [≤ 5 %], [> 15 %],
   ),
-  caption: [Umbrales y guardrail.],
+  caption: [Línea base, objetivo y alerta de cada indicador.],
   kind: table,
 )
 
-El guardrail es necesario porque el promedio solo incluye atenciones completadas: sin él, una baja podría deberse a que las atenciones problemáticas se cancelan.
+Los guardrails son necesarios porque el promedio solo incluye atenciones completadas: sin ellos, una baja podría deberse a que las atenciones problemáticas se cancelan.
 
 == Resultados
 
-Corrida del simulador con el flujo vigente (escáner siempre activo): 5 días hábiles y 120 atenciones por día en cada escenario.
+Corrida del simulador con el flujo vigente: 5 días hábiles y 120 atenciones por día en cada escenario.
 
 #figure(
   table(
@@ -339,8 +302,9 @@ Corrida del simulador con el flujo vigente (escáner siempre activo): 5 días h�
     [Completadas], [599 (*99,8 %*)], [536 (*89,3 %*)],
     [Canceladas], [1], [64],
     [*Tiempo promedio identificación + pago*], [*2,5 s*], [*36,8 s*],
+    [Diferencia contra la línea base (≈ 40 s)], [≈ 94 % menos], [≈ 8 % menos],
     [Rango diario del promedio], [1,9 – 3,5 s], [34,1 – 39,8 s],
-    [p90 diario], [12,3 – 16,4 s], [62,8 – 70,6 s],
+    [p90 diario (dato observado)], [12,3 – 16,4 s], [62,8 – 70,6 s],
     [Tramo identificación (promedio)], [0,9 s], [12,8 s],
     [Tramo pago / confirmación (promedio)], [1,6 s], [23,9 s],
     [Atenciones con `identification_failed`], [44 (7,3 %)], [264 (44,0 %)],
@@ -349,32 +313,30 @@ Corrida del simulador con el flujo vigente (escáner siempre activo): 5 días h�
     [Identificaciones `manual`], [41 de 599 (7 %)], [234 de 582 (40 %)],
     [Total por medio: billetera / efectivo], [0,9 s / 16,5 s], [11,7 s / 49,8 s],
   ),
-  caption: [Resultados de las corridas de los escenarios A y B (`v_metric_daily`, `v_service_outcomes` y consultas sobre `analytics_events`).],
+  caption: [Resultados de las corridas de los escenarios A y B.],
   kind: table,
 )
 
-Los tramos se promedian sobre eventos distintos (todas las identificaciones y solo los pagos completados), por lo que la suma puede diferir en una décima del total. El p50 de A es de pocos milisegundos (4 a 41 ms): la mayoría de las atenciones es un pedido de billetera leído a la primera, en el que lo único que se mide es el procesamiento del servidor sobre la base local.
+Los tramos se promedian sobre eventos distintos (todas las identificaciones y solo los pagos completados), por lo que la suma puede diferir en una décima del total. El p50 de A es de pocos milisegundos (4 a 41 ms): la mayoría de las atenciones es un pedido de billetera leído a la primera, donde solo se mide el procesamiento del sistema.
 
 == Escenario A — Los valores van bien
 
 *Lectura.*
-- El promedio (2,5 s) está muy por debajo del objetivo de 30 s y es estable (1,9 a 3,5 s por día); el p90 (12,3 a 16,4 s) también cumple su objetivo de 45 s todos los días.
-- El guardrail se cumple: se completa el 99,8 %, por lo que el buen promedio *no* se explica por abandonos.
+- El promedio (2,5 s) cumple el objetivo de ≤ 10 s todos los días (1,9 a 3,5 s) y está muy por debajo de la línea base de 40 s (≈ 94 % menos). El p90 observado (12,3 a 16,4 s) también queda muy por debajo de los 40 s.
+- Los guardrails se cumplen: se completa el 99,8 % (objetivo ≥ 95 %), por lo que el buen promedio *no* se explica por abandonos.
 - El 7,3 % de atenciones con error de identificación, casi todas lecturas fallidas (41 `invalid_format`), supera el objetivo de 5 % pero queda lejos de la alerta de 15 %.
 - El 90 % de los pedidos es con billetera: en caja solo se escanea y el canje es automático (0,9 s). El efectivo es el segmento más lento (61 atenciones, 16,5 s).
 
 *Decisiones de producto.*
-+ *Mantener el flujo de caja actual* (escáner siempre activo, canje automático de billetera) y no invertir en optimizarlo más: pasar de 2,5 s a 2 s no cambia la experiencia del estudiante.
-+ *Validar con el _lagging indicator_:* confirmar que baja la espera en la fila y suben las viandas vendidas por franja (se propone medir 2 semanas con muestreo manual de la fila).
-+ *Ajustar la meta* a ≤ 10 s para detectar regresiones antes; 30 s quedó demasiado holgado.
-+ *Monitorear el efectivo* como próxima oportunidad (10 % de las atenciones, 16,5 s contra 0,9 s de billetera), por ejemplo invitando a pagar por adelantado.
-+ *Seguir mirando* el 7,3 % de errores de identificación y el 7 % de identificaciones manuales (13,3 s): son los primeros síntomas que el escenario B muestra amplificados.
++ *Mantener el flujo de caja actual* (lector siempre activo, canje automático de billetera) y no invertir en optimizarlo más: pasar de 2,5 s a 2 s no cambia la experiencia del estudiante.
++ *Atender el efectivo* como próxima oportunidad (10 % de las atenciones, 16,5 s contra 0,9 s de billetera), por ejemplo invitando a pagar por adelantado.
++ *Dar seguimiento* al 7,3 % de errores de identificación y al 7 % de identificaciones manuales (13,3 s): son los primeros síntomas que el escenario B muestra amplificados.
 
 == Escenario B — Los valores van mal
 
 *Lectura.*
-- El promedio (36,8 s) supera el objetivo y está sobre 30 s todos los días (34,1 a 39,8 s); el p90 (62,8 a 70,6 s) supera la alerta de 60 s todos los días.
-- El guardrail también falla: solo el 89,3 % se completa (alerta < 90 %), con 64 cancelaciones (32 `no_cash`, 18 por 60 s sin escaneo válido y 14 `student_left`). El 44,0 % de las atenciones tiene errores de identificación, muy por encima de la alerta de 15 %.
+- El promedio (36,8 s) supera la alerta de 15 s todos los días (34,1 a 39,8 s) y mejora apenas la línea base de 40 s (≈ 8 % menos, unos 3 s por estudiante): en B el producto no entrega su valor. El p90 observado (62,8 a 70,6 s) supera incluso la línea base.
+- Los guardrails también fallan: solo el 89,3 % se completa (alerta < 90 %), con 64 cancelaciones (32 `no_cash`, 18 por 60 s sin escaneo válido y 14 `student_left`). El 44,0 % de las atenciones tiene errores de identificación, muy por encima de la alerta de 15 %.
 - *¿Dónde se pierde el tiempo?* Separar `identification_failed` y los métodos de identificación muestra que el problema está en los dos tramos:
 
 #figure(
@@ -433,37 +395,18 @@ Los tramos se promedian sobre eventos distintos (todas las identificaciones y so
 )
 
 *Proceso de decisión.*
-+ *Día 0:* se dispara la alerta (promedio > 30 s durante 2 días). Con `v_service_outcomes` y `v_error_reasons` se aísla la causa y se priorizan la acción 1 (mayor peso: 40 % de identificaciones manuales), la 4 (bajo esfuerzo, solo la app) y luego la 3, que ataca el tramo de pago.
-+ *Semana 1:* se implementan las acciones 1 y 4 y se compara la semana siguiente contra esta línea base (36,8 s; 89,3 % de completadas). La acción 2 entra si `order_not_found` persiste.
-+ *Criterio de éxito:* promedio < 30 s *y* completadas ≥ 95 %. Si el promedio baja pero las completadas no suben, la mejora es falsa (se cancelan las atenciones lentas) y se revisa.
++ *Día 0:* se dispara la alerta (promedio diario > 15 s). Con el embudo y el desglose de errores por motivo se aísla la causa y se priorizan la acción 1 (mayor peso: 40 % de identificaciones manuales), la 4 (bajo esfuerzo, solo la app) y luego la 3, que ataca el tramo de pago.
++ *Semana 1:* se implementan las acciones 1 y 4 y se compara la semana siguiente contra los valores de esta corrida (36,8 s; 89,3 % de completadas). La acción 2 entra si `order_not_found` persiste.
++ *Criterio de éxito:* promedio ≤ 10 s *y* completadas ≥ 95 %. Si el promedio baja pero las completadas no suben, la mejora es falsa (se cancelan las atenciones lentas) y se revisa.
 + *Si no mejora:* se escala la acción 3 y se evalúa una segunda caja en la franja de 12:30 a 13:30.
 
 El escenario A representa el estado al que apuntan estas acciones (7 % manual, 90 % billetera, pocos pedidos vencidos o ya usados, 2,5 s), lo que respalda que las causas identificadas en B explican la diferencia.
 
-== Evolución de las decisiones de producto
-
-Durante el desarrollo se tomaron dos decisiones de producto que se evaluaron con la misma métrica: *canjear automáticamente los pedidos de billetera* tras un escaneo válido (antes el cajero presionaba "Confirmar" también en esos pedidos, ya pagados) y *dejar el escáner siempre activo*, quitando el botón "Iniciar atención".
-
-#figure(
-  table(
-    columns: (1fr, auto, auto),
-    [Etapa (promedio identificación + pago)], [A], [B],
-    [Con "Confirmar" también en billetera], [8,9 s], [47,3 s],
-    [Con canje automático de billetera], [6,7 s], [43,5 s],
-    [Con escáner siempre activo (corrida vigente)], [*2,5 s*], [*36,8 s*],
-  ),
-  caption: [Evolución del promedio entre corridas del simulador.],
-  kind: table,
-)
-
-Son corridas distintas del simulador y el modelo de comportamiento cambió con el flujo, por lo que es una *estimación del efecto*, no una medición; debe confirmarse con uso real (`data_source = 'cashier_app'`). Además, parte de la baja de la última decisión *no es una mejora del flujo sino un cambio de dónde empieza la métrica*: ya no cuenta el tiempo entre que el operador abre la atención y el primer escaneo ni la demora del canje automático. Lo que sí mejora es que el operador no tiene ese paso previo. En contrapartida, los errores de identificación suben (en A, de 2,5 % a 7,3 %), porque las lecturas fallidas ahora son eventos `identification_failed` que antes ocurrían fuera del sistema.
-
 // ---------------------------------------------------------------- 8
 = Conclusiones
 
-- Se eligió como _leading indicator_ el *tiempo promedio de identificación y pago por estudiante* y se lo instrumentó con seis eventos, incluido `identification_failed`, que permite distinguir los errores de identificación de los de pago. Los cambios respecto del plan de la cátedra están documentados y no alteran el significado de la métrica.
-- La analítica es una solución propia sobre PostgreSQL con entrega *asincrónica* (canal `tokio::mpsc`): favorece la performance, la disponibilidad y la privacidad, a costa de aceptar la posible pérdida de eventos en cola ante un cierre abrupto.
-- La funcionalidad mínima cubre el recorrido completo: pedido y código de barras en la app del alumno, API, y canje en caja con antidoble canje. Los datos de los escenarios salen del mismo core que el uso real.
-- *Escenario A:* 2,5 s de promedio y 99,8 % de atenciones completadas; se mantiene el flujo y se propone una meta más exigente (≤ 10 s).
-- *Escenario B:* 36,8 s, p90 sobre la alerta y solo 89,3 % de completadas. Los eventos ubican las causas en la lectura del código (40 % de identificaciones manuales) y en el efectivo (66 % del mix), y de ahí salen las acciones priorizadas.
-- Todas las cifras provienen del simulador: el siguiente paso es confirmarlas con uso real (`cashier_app`) y contrastarlas con el _lagging indicator_.
+- Se eligió como _leading indicator_ el *tiempo promedio de identificación y pago por estudiante* y se lo instrumentó con seis eventos, incluido `identification_failed`, que permite distinguir los errores de identificación de los de pago.
+- La analítica es una solución propia sobre PostgreSQL con registro *asincrónico*: favorece la performance, la disponibilidad y la privacidad, a costa de aceptar la posible pérdida de eventos pendientes ante un cierre abrupto.
+- La funcionalidad mínima cubre el recorrido completo: pedido y código de barras en la app del alumno, API, y canje en caja con antidoble canje. Los datos de los escenarios salen del mismo núcleo que el uso real.
+- *Escenario A:* 2,5 s de promedio (objetivo ≤ 10 s, línea base de 40 s) y 99,8 % de atenciones completadas; se mantiene el flujo actual.
+- *Escenario B:* 36,8 s de promedio, por encima de la alerta de 15 s y casi igual a la línea base de 40 s, con solo 89,3 % de completadas. Los eventos ubican las causas en la lectura del código (40 % de identificaciones manuales) y en el efectivo (66 % del mix), y de ahí salen las acciones priorizadas.

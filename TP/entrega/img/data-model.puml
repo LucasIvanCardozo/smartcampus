@@ -1,0 +1,42 @@
+@startuml data-model
+title Modelo de datos
+hide circle
+skinparam shadowing false
+skinparam defaultFontSize 14
+skinparam dpi 200
+class Estudiante {
+  dni
+  legajo
+  nombre
+  email
+}
+class Billetera {
+  saldo
+}
+class Pedido {
+  código (SC-XXXXXX)
+  medio de pago (billetera | efectivo)
+  importe
+  estado (pagado | pendiente de cobro |\ncanjeado | cancelado)
+  vigencia
+  fecha de canje
+  identificador de atención
+}
+class "Movimiento de billetera" as Mov {
+  tipo (carga | compra | reembolso)
+  importe
+  saldo posterior
+}
+class "Evento de analítica" as Evt {
+  nombre
+  identificador de atención
+  fecha y hora
+  origen (uso real | simulador)
+  propiedades
+}
+Estudiante "1" -- "1" Billetera
+Estudiante "1" -- "*" Pedido
+Billetera "1" -- "*" Mov
+Pedido "1" -- "0..2" Mov : compra, reembolso
+Pedido "1" .. "*" Evt : atención
+@enduml
