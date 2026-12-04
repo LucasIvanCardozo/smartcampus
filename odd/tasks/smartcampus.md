@@ -90,6 +90,7 @@ Seed students (password `campus123`): see `db/init/02_seed.sql`.
 | T14 | S10 — always-on scanner flow in cashier core/UI/simulator + tests + docs | writer | 4631cf9 (done: 18 tests, clippy OK, pnpm build OK, app starts; A 2.5 s, B 36.8 s; UI not clicked) |
 | T15 | S2 — payment_completed stamped after measured server processing (no 0 ms services); DB reset to seed + simulator data | inline | bdd1e78 (RED→GREEN, 19 tests; wallet p50 4 ms) |
 | T16 | S1 — TP U4 PDF (Typst) in TP/entrega/ | writer + inline fix | 29c8563 (10 pages; sequence diagram split in two for legibility) |
+| T17 | S1 — revise TP PDF with team feedback (L14) | writer | — |
 
 ## Log
 
@@ -107,3 +108,4 @@ L10 — User: "Bien, solo una cosa mas que quiero modificar con respecto al fluj
 L11 — User decisions: "Mantener una confirmación solo para efectivo"; "Primer intento de escaneo (Recomendado)".
 L12 — User: "1. si me parece bien, la latencia simulada deberia ser lo que tardaria en procesarse en el servidor 2. si la estuve probando, quiero que resetees la db (osea que queden los datos creados por vos)".
 L13 — User: "genial! ahora con todo lo que hicimos quiero que generes un pdf para el tp .../TP/OPT-EPS 2026 2C TP Real Entrega U4 Métricas II.pdf". Decisions: integrantes Lucas Cardozo, Santiago Lareu, Valentino Chiola, Augusto Sulsente, Joan Szapowalo; Grupo 1; materia Estrategias para productos de Software; sin docente ni universidad; sin capturas (demo en vivo); compacto ~8-10 páginas.
+L14 — Team PDF feedback: remove 2.1 (no cátedra plan existed; it was an internal refactor), simpler non-technical section 3, no project paths, one high-level UML per app before 4.1, no AI hints/recommendations/hedging, no deep technical terms. Data: metric target <= 10 s, alert > 15 s; guardrails confirmed (completed >= 95%/<90%, identification errors <= 5%/>15%); baseline from TP Métricas I ≈ 40 s; remove the before/after iterations section.
