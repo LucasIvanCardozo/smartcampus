@@ -166,7 +166,7 @@ Los resultados se muestran en la pestaña *Métricas* de la app del cajero, con 
 // ---------------------------------------------------------------- 4
 = Arquitectura (modelo UML)
 
-El modelo UML se compone de seis diagramas: la arquitectura de cada aplicación, el despliegue, el modelo de datos y dos secuencias. El dinero se mueve en un solo lugar por paso: la API descuenta el saldo al crear el pedido, y la caja solo canjea el pedido y registra los eventos.
+El modelo UML se compone de cuatro diagramas: la arquitectura de cada aplicación, el despliegue y el modelo de datos. El dinero se mueve en un solo lugar por paso: la API descuenta el saldo al crear el pedido, y la caja solo canjea el pedido y registra los eventos.
 
 *Arquitectura de cada aplicación.* La app del alumno consulta una API REST mínima, necesaria porque una app móvil no puede tener credenciales de la base de datos. La app del cajero trabaja directamente sobre la base: su núcleo canjea pedidos y registra los eventos en segundo plano, y un tablero de métricas los muestra.
 
@@ -182,29 +182,19 @@ El modelo UML se compone de seis diagramas: la arquitectura de cada aplicación,
 
 *Despliegue.* La PC de caja (con el lector de código de barras y la app del cajero) y el celular del alumno (Android o Linux) se conectan al servidor del campus, donde corren la API y la base de datos PostgreSQL.
 
-*Modelo de datos.* Estudiantes, billeteras, pedidos (con código único `SC-XXXXXX` y estado pagado, pendiente de cobro, canjeado o cancelado), movimientos de billetera y eventos de analítica, vinculados al pedido por la atención.
-
 #figure(
-  grid(
-    columns: (1fr, 1.15fr),
-    column-gutter: 0.6cm,
-    align: bottom,
-    image("img/deployment.png", width: 100%), image("img/data-model.png", width: 100%),
-  ),
-  caption: [Diagramas de despliegue (izquierda) y de modelo de datos (derecha).],
+  image("img/deployment.png", width: 75%),
+  caption: [Diagrama de despliegue.],
 )
 
-*Secuencia.* Recorre el pedido del alumno (billetera o efectivo) y la atención en caja, con el evento que se registra en cada paso. Billetera: un escaneo válido identifica y canjea en la misma operación. Efectivo: el operador cobra y confirma, o cancela con un motivo.
+#block(breakable: false)[
+  *Modelo de datos.* Estudiantes, billeteras, pedidos (con código único `SC-XXXXXX` y estado pagado, pendiente de cobro, canjeado o cancelado), movimientos de billetera y eventos de analítica, vinculados al pedido por la atención.
 
-#figure(
-  image("img/sequence-order.png", width: 58%),
-  caption: [Diagrama de secuencia (a): el alumno hace el pedido en la app (billetera o efectivo).],
-)
-
-#figure(
-  image("img/sequence-counter.png", height: 15.5cm),
-  caption: [Diagrama de secuencia (b): atención en caja y eventos del tracking plan.],
-)
+  #figure(
+    image("img/data-model.png", width: 85%),
+    caption: [Diagrama del modelo de datos.],
+  )
+]
 
 == Decisiones de integración de la analítica
 
