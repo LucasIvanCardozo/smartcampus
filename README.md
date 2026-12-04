@@ -23,6 +23,8 @@ Sistema para agilizar la fila del comedor universitario:
 | Funcionalidad mínima | `student_app/`, `api/`, `cashier/` |
 | Recopilar datos y escenarios A/B con toma de decisiones | [docs/scenarios.md](docs/scenarios.md) |
 
+Guía paso a paso para instalar y correr el proyecto en otra PC: [SETUP.md](SETUP.md).
+
 ## Requisitos
 
 Docker, Rust (stable), Node + pnpm, Flutter 3.50+ y, para Android, el Android SDK.
